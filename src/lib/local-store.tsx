@@ -1,0 +1,732 @@
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import {
+  isSyncConfigured,
+  loadSyncConfig,
+  pullDataFromDrive,
+  pushDataToDrive,
+  saveSyncConfig,
+  type DriveSyncConfig,
+  type SyncStatus,
+} from "@/lib/drive-sync";
+
+export interface PatrulhaItem {
+  id: string;
+  nome: string;
+}
+
+export interface JovemItem {
+  id: string;
+  nome: string;
+  patrulhaId: string | null;
+}
+
+export interface MaterialItem {
+  id: string;
+  item: string;
+  marcado: boolean;
+}
+
+export interface AtividadeItem {
+  id: string;
+  titulo: string;
+  descricao: string;
+  data: string;
+  tem_horario: boolean;
+  local: string;
+  tipo: "externa" | "interna";
+  atividade_sede: boolean | null;
+  materiais: MaterialItem[];
+}
+
+export interface TarefaItem {
+  id: string;
+  titulo: string;
+  descricao: string;
+  prazo: string;
+  pontos: number;
+  pontuada: boolean;
+  patrulhaId: string | null;
+  concluidasPor: string[];
+}
+
+export interface AjustePontuacaoItem {
+  id: string;
+  patrulhaId: string;
+  pontos: number;
+  motivo: string;
+  created_at: string;
+}
+
+export interface AssinaturasData {
+  chefe?: string;
+  diretor?: string;
+}
+
+export interface LocalStoreData {
+  version: 1;
+  updatedAt?: string;
+  patrulhas: PatrulhaItem[];
+  jovens: JovemItem[];
+  atividades: AtividadeItem[];
+  /** Mapa de data ISO (YYYY-MM-DD) -> { [jovemId]: presente } */
+  chamadas: Record<string, Record<string, boolean>>;
+  tarefas: TarefaItem[];
+  ajustesPontuacao: AjustePontuacaoItem[];
+  assinaturas: AssinaturasData;
+}
+
+const STORAGE_KEY = "yawalapiti-offline-v1";
+
+export const PATRULHAS_PADRAO: PatrulhaItem[] = [
+  { id: "galibi", nome: "Galibi" },
+  { id: "krenak", nome: "Krenak" },
+  { id: "maxakali", nome: "Maxakali" },
+  { id: "txucarramae", nome: "Txucarramãe" },
+];
+
+function estadoInicial(): LocalStoreData {
+  return {
+    version: 1,
+    patrulhas: PATRULHAS_PADRAO.map((p) => ({ ...p })),
+    jovens: [],
+    atividades: [],
+    chamadas: {},
+    tarefas: [],
+    ajustesPontuacao: [],
+    assinaturas: {},
+  };
+}
+
+export function gerarId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function normalizarDados(raw: unknown): LocalStoreData {
+  const base = estadoInicial();
+  if (!raw || typeof raw !== "object") return base;
+  const obj = raw as Partial<LocalStoreData>;
+  return {
+    version: 1,
+    updatedAt: typeof obj.updatedAt === "string" ? obj.updatedAt : undefined,
+    patrulhas:
+      Array.isArray(obj.patrulhas) && obj.patrulhas.length > 0
+        ? obj.patrulhas
+            .filter(
+              (p): p is PatrulhaItem =>
+                Boolean(p && typeof p.id === "string" && typeof p.nome === "string"),
+            )
+            .map((p) => ({ id: p.id, nome: p.nome.trim() || p.id }))
+        : base.patrulhas,
+    jovens: Array.isArray(obj.jovens) ? obj.jovens : [],
+    atividades: Array.isArray(obj.atividades)
+      ? obj.atividades.map((a) => ({
+          ...a,
+          materiais: Array.isArray(a.materiais) ? a.materiais : [],
+        }))
+      : [],
+    chamadas: obj.chamadas && typeof obj.chamadas === "object" ? obj.chamadas : {},
+    tarefas: Array.isArray(obj.tarefas)
+      ? obj.tarefas.map((t) => ({
+          ...t,
+          concluidasPor: Array.isArray(t.concluidasPor) ? t.concluidasPor : [],
+        }))
+      : [],
+    ajustesPontuacao: Array.isArray(obj.ajustesPontuacao) ? obj.ajustesPontuacao : [],
+    assinaturas: obj.assinaturas && typeof obj.assinaturas === "object" ? obj.assinaturas : {},
+  };
+}
+
+function carregarDoStorage(): LocalStoreData {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return estadoInicial();
+    return normalizarDados(JSON.parse(raw));
+  } catch {
+    return estadoInicial();
+  }
+}
+
+interface LocalStoreContextValue {
+  data: LocalStoreData;
+  // Patrulhas
+  addPatrulha: (nome: string) => PatrulhaItem | null;
+  renamePatrulha: (id: string, nome: string) => void;
+  deletePatrulha: (id: string) => void;
+  // Jovens
+  addJovem: (nome: string, patrulhaId: string | null) => void;
+  updateJovem: (id: string, nome: string, patrulhaId: string | null) => void;
+  deleteJovem: (id: string) => void;
+  // Atividades
+  saveAtividade: (atividade: Omit<AtividadeItem, "id" | "materiais"> & { id?: string }) => void;
+  deleteAtividade: (id: string) => void;
+  clearAtividades: () => void;
+  addMaterial: (atividadeId: string, item: string) => void;
+  toggleMaterial: (atividadeId: string, materialId: string) => void;
+  deleteMaterial: (atividadeId: string, materialId: string) => void;
+  // Chamadas
+  saveChamada: (dataISO: string, presencas: Record<string, boolean>) => void;
+  deleteChamada: (dataISO: string) => void;
+  clearChamadas: () => void;
+  // Pontuações & Tarefas
+  saveTarefa: (tarefa: Omit<TarefaItem, "id" | "concluidasPor"> & { id?: string }) => void;
+  deleteTarefa: (id: string) => void;
+  toggleTarefaConcluida: (tarefaId: string, patrulhaId: string) => void;
+  addAjustePontuacao: (patrulhaId: string, pontos: number, motivo: string) => void;
+  deleteAjustePontuacao: (id: string) => void;
+  resetPontuacoes: () => void;
+  // Assinaturas
+  setAssinatura: (quem: "chefe" | "diretor", dataUrl: string) => void;
+  // Backup manual
+  exportBackup: () => string;
+  importBackup: (json: string) => void;
+  // Sincronização Google Drive (Apps Script)
+  syncConfig: DriveSyncConfig;
+  syncStatus: SyncStatus;
+  syncError: string | null;
+  updateSyncConfig: (partial: Partial<Pick<DriveSyncConfig, "url" | "token" | "autoSync">>) => void;
+  syncPushNow: (override?: { url?: string; token?: string }) => Promise<void>;
+  syncPullNow: (override?: { url?: string; token?: string }) => Promise<boolean>;
+}
+
+const LocalStoreContext = createContext<LocalStoreContextValue | null>(null);
+
+export function LocalStoreProvider({ children }: { children: ReactNode }) {
+  const [data, setDataState] = useState<LocalStoreData>(() => carregarDoStorage());
+  const [syncConfig, setSyncConfig] = useState<DriveSyncConfig>(() => loadSyncConfig());
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>(() => {
+    const cfg = loadSyncConfig();
+    if (!isSyncConfigured(cfg)) return "disabled";
+    return cfg.pendingSync ? "pending" : cfg.lastSyncAt ? "synced" : "idle";
+  });
+  const [syncError, setSyncError] = useState<string | null>(null);
+
+  const dataRef = useRef(data);
+  dataRef.current = data;
+  const syncConfigRef = useRef(syncConfig);
+  syncConfigRef.current = syncConfig;
+  const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const syncingRef = useRef(false);
+
+  // Persiste dados localmente sempre que mudam
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+    } catch (e) {
+      console.error("Falha ao salvar dados locais:", e);
+    }
+  }, [data]);
+
+  // Persiste config de sync
+  useEffect(() => {
+    saveSyncConfig(syncConfig);
+  }, [syncConfig]);
+
+  const executarPush = useCallback(
+    async (override?: { url?: string; token?: string }) => {
+      const cfg = syncConfigRef.current;
+      const url = (override?.url ?? cfg.url).trim();
+      const token = (override?.token ?? cfg.token).trim();
+
+      if (!url.startsWith("https://") || !token) {
+        throw new Error("Configure a URL do Apps Script (https://...) e o Token secreto.");
+      }
+
+      if (syncingRef.current) return;
+      syncingRef.current = true;
+      setSyncStatus("syncing");
+      setSyncError(null);
+
+      try {
+        const { savedAt } = await pushDataToDrive(url, token, dataRef.current);
+        setSyncConfig((prev) => ({
+          ...prev,
+          lastSyncAt: savedAt,
+          pendingSync: false,
+        }));
+        setSyncStatus("synced");
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Erro ao sincronizar com o Google Drive.";
+        setSyncConfig((prev) => ({ ...prev, pendingSync: true }));
+        if (typeof navigator !== "undefined" && !navigator.onLine) {
+          setSyncStatus("pending");
+          setSyncError("Sem internet. Será sincronizado automaticamente ao reconectar.");
+        } else {
+          setSyncStatus("error");
+          setSyncError(msg);
+        }
+        throw err;
+      } finally {
+        syncingRef.current = false;
+      }
+    },
+    [],
+  );
+
+  const agendarAutoSync = useCallback(() => {
+    const cfg = syncConfigRef.current;
+    if (!isSyncConfigured(cfg) || !cfg.autoSync) return;
+
+    setSyncConfig((prev) => (prev.pendingSync ? prev : { ...prev, pendingSync: true }));
+
+    if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+
+    if (typeof navigator !== "undefined" && !navigator.onLine) {
+      setSyncStatus("pending");
+      return;
+    }
+
+    setSyncStatus("pending");
+    debounceTimerRef.current = setTimeout(() => {
+      void executarPush().catch(() => undefined);
+    }, 2000);
+  }, [executarPush]);
+
+  // Wrapper de setData para alterações locais do usuário (atualiza updatedAt e agenda auto-sync)
+  const mutateData = useCallback(
+    (updater: (prev: LocalStoreData) => LocalStoreData) => {
+      setDataState((prev) => ({
+        ...updater(prev),
+        updatedAt: new Date().toISOString(),
+      }));
+      agendarAutoSync();
+    },
+    [agendarAutoSync],
+  );
+
+  // Ao reconectar à internet ou voltar ao app, envia pendências automaticamente
+  useEffect(() => {
+    const tentarPendentes = () => {
+      const cfg = syncConfigRef.current;
+      if (
+        cfg.pendingSync &&
+        cfg.autoSync &&
+        isSyncConfigured(cfg) &&
+        (typeof navigator === "undefined" || navigator.onLine)
+      ) {
+        void executarPush().catch(() => undefined);
+      }
+    };
+
+    tentarPendentes();
+    window.addEventListener("online", tentarPendentes);
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") tentarPendentes();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+
+    return () => {
+      window.removeEventListener("online", tentarPendentes);
+      document.removeEventListener("visibilitychange", onVisibility);
+      if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+    };
+  }, [executarPush]);
+
+  const updateSyncConfig = useCallback(
+    (partial: Partial<Pick<DriveSyncConfig, "url" | "token" | "autoSync">>) => {
+      setSyncError(null);
+      setSyncConfig((prev) => {
+        const next = { ...prev, ...partial };
+        if (!isSyncConfigured(next)) {
+          setSyncStatus("disabled");
+        } else if (next.pendingSync) {
+          setSyncStatus("pending");
+        } else {
+          setSyncStatus(next.lastSyncAt ? "synced" : "idle");
+        }
+        return next;
+      });
+    },
+    [],
+  );
+
+  const syncPullNow = useCallback(
+    async (override?: { url?: string; token?: string }): Promise<boolean> => {
+      const cfg = syncConfigRef.current;
+      const url = (override?.url ?? cfg.url).trim();
+      const token = (override?.token ?? cfg.token).trim();
+
+      if (!url.startsWith("https://") || !token) {
+        throw new Error("Configure a URL do Apps Script (https://...) e o Token secreto.");
+      }
+
+      setSyncStatus("syncing");
+      setSyncError(null);
+      try {
+        const res = await pullDataFromDrive(url, token);
+        if (!res.exists || !res.data) {
+          setSyncStatus("idle");
+          return false;
+        }
+        if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+        setDataState(normalizarDados(res.data));
+        setSyncConfig((prev) => ({
+          ...prev,
+          lastSyncAt: res.updatedAt ?? new Date().toISOString(),
+          pendingSync: false,
+        }));
+        setSyncStatus("synced");
+        return true;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Erro ao baixar dados do Google Drive.";
+        setSyncStatus("error");
+        setSyncError(msg);
+        throw err;
+      }
+    },
+    [],
+  );
+
+  const addPatrulha = useCallback(
+    (nome: string): PatrulhaItem | null => {
+      const limpo = nome.trim();
+      if (!limpo) return null;
+      const novo: PatrulhaItem = { id: gerarId(), nome: limpo };
+      mutateData((prev) => ({ ...prev, patrulhas: [...prev.patrulhas, novo] }));
+      return novo;
+    },
+    [mutateData],
+  );
+
+  const renamePatrulha = useCallback(
+    (id: string, nome: string) => {
+      const limpo = nome.trim();
+      if (!limpo) return;
+      mutateData((prev) => ({
+        ...prev,
+        patrulhas: prev.patrulhas.map((p) => (p.id === id ? { ...p, nome: limpo } : p)),
+      }));
+    },
+    [mutateData],
+  );
+
+  const deletePatrulha = useCallback(
+    (id: string) => {
+      mutateData((prev) => ({
+        ...prev,
+        patrulhas: prev.patrulhas.filter((p) => p.id !== id),
+        jovens: prev.jovens.map((j) => (j.patrulhaId === id ? { ...j, patrulhaId: null } : j)),
+        tarefas: prev.tarefas.map((t) => ({
+          ...t,
+          patrulhaId: t.patrulhaId === id ? null : t.patrulhaId,
+          concluidasPor: t.concluidasPor.filter((pid) => pid !== id),
+        })),
+        ajustesPontuacao: prev.ajustesPontuacao.filter((a) => a.patrulhaId !== id),
+      }));
+    },
+    [mutateData],
+  );
+
+  const addJovem = useCallback(
+    (nome: string, patrulhaId: string | null) => {
+      const limpo = nome.trim();
+      if (!limpo) return;
+      mutateData((prev) => ({
+        ...prev,
+        jovens: [...prev.jovens, { id: gerarId(), nome: limpo, patrulhaId }],
+      }));
+    },
+    [mutateData],
+  );
+
+  const updateJovem = useCallback(
+    (id: string, nome: string, patrulhaId: string | null) => {
+      const limpo = nome.trim();
+      if (!limpo) return;
+      mutateData((prev) => ({
+        ...prev,
+        jovens: prev.jovens.map((j) => (j.id === id ? { ...j, nome: limpo, patrulhaId } : j)),
+      }));
+    },
+    [mutateData],
+  );
+
+  const deleteJovem = useCallback(
+    (id: string) => {
+      mutateData((prev) => {
+        const novasChamadas: Record<string, Record<string, boolean>> = {};
+        for (const [dt, mapa] of Object.entries(prev.chamadas)) {
+          const copia = { ...mapa };
+          delete copia[id];
+          novasChamadas[dt] = copia;
+        }
+        return {
+          ...prev,
+          jovens: prev.jovens.filter((j) => j.id !== id),
+          chamadas: novasChamadas,
+        };
+      });
+    },
+    [mutateData],
+  );
+
+  const saveAtividade = useCallback(
+    (atividade: Omit<AtividadeItem, "id" | "materiais"> & { id?: string }) => {
+      mutateData((prev) => {
+        if (atividade.id) {
+          return {
+            ...prev,
+            atividades: prev.atividades.map((a) =>
+              a.id === atividade.id ? { ...a, ...atividade, id: a.id } : a,
+            ),
+          };
+        }
+        const nova: AtividadeItem = { ...atividade, id: gerarId(), materiais: [] };
+        return { ...prev, atividades: [...prev.atividades, nova] };
+      });
+    },
+    [mutateData],
+  );
+
+  const deleteAtividade = useCallback(
+    (id: string) => {
+      mutateData((prev) => ({
+        ...prev,
+        atividades: prev.atividades.filter((a) => a.id !== id),
+      }));
+    },
+    [mutateData],
+  );
+
+  const clearAtividades = useCallback(() => {
+    mutateData((prev) => ({ ...prev, atividades: [] }));
+  }, [mutateData]);
+
+  const addMaterial = useCallback(
+    (atividadeId: string, item: string) => {
+      const limpo = item.trim();
+      if (!limpo) return;
+      mutateData((prev) => ({
+        ...prev,
+        atividades: prev.atividades.map((a) =>
+          a.id === atividadeId
+            ? { ...a, materiais: [...a.materiais, { id: gerarId(), item: limpo, marcado: false }] }
+            : a,
+        ),
+      }));
+    },
+    [mutateData],
+  );
+
+  const toggleMaterial = useCallback(
+    (atividadeId: string, materialId: string) => {
+      mutateData((prev) => ({
+        ...prev,
+        atividades: prev.atividades.map((a) =>
+          a.id === atividadeId
+            ? {
+                ...a,
+                materiais: a.materiais.map((m) =>
+                  m.id === materialId ? { ...m, marcado: !m.marcado } : m,
+                ),
+              }
+            : a,
+        ),
+      }));
+    },
+    [mutateData],
+  );
+
+  const deleteMaterial = useCallback(
+    (atividadeId: string, materialId: string) => {
+      mutateData((prev) => ({
+        ...prev,
+        atividades: prev.atividades.map((a) =>
+          a.id === atividadeId
+            ? { ...a, materiais: a.materiais.filter((m) => m.id !== materialId) }
+            : a,
+        ),
+      }));
+    },
+    [mutateData],
+  );
+
+  const saveChamada = useCallback(
+    (dataISO: string, presencas: Record<string, boolean>) => {
+      mutateData((prev) => ({
+        ...prev,
+        chamadas: { ...prev.chamadas, [dataISO]: { ...presencas } },
+      }));
+    },
+    [mutateData],
+  );
+
+  const deleteChamada = useCallback(
+    (dataISO: string) => {
+      mutateData((prev) => {
+        const copia = { ...prev.chamadas };
+        delete copia[dataISO];
+        return { ...prev, chamadas: copia };
+      });
+    },
+    [mutateData],
+  );
+
+  const clearChamadas = useCallback(() => {
+    mutateData((prev) => ({ ...prev, chamadas: {} }));
+  }, [mutateData]);
+
+  const saveTarefa = useCallback(
+    (tarefa: Omit<TarefaItem, "id" | "concluidasPor"> & { id?: string }) => {
+      mutateData((prev) => {
+        if (tarefa.id) {
+          return {
+            ...prev,
+            tarefas: prev.tarefas.map((t) =>
+              t.id === tarefa.id ? { ...t, ...tarefa, id: t.id } : t,
+            ),
+          };
+        }
+        return {
+          ...prev,
+          tarefas: [...prev.tarefas, { ...tarefa, id: gerarId(), concluidasPor: [] }],
+        };
+      });
+    },
+    [mutateData],
+  );
+
+  const deleteTarefa = useCallback(
+    (id: string) => {
+      mutateData((prev) => ({
+        ...prev,
+        tarefas: prev.tarefas.filter((t) => t.id !== id),
+      }));
+    },
+    [mutateData],
+  );
+
+  const toggleTarefaConcluida = useCallback(
+    (tarefaId: string, patrulhaId: string) => {
+      mutateData((prev) => ({
+        ...prev,
+        tarefas: prev.tarefas.map((t) => {
+          if (t.id !== tarefaId) return t;
+          const ja = t.concluidasPor.includes(patrulhaId);
+          return {
+            ...t,
+            concluidasPor: ja
+              ? t.concluidasPor.filter((id) => id !== patrulhaId)
+              : [...t.concluidasPor, patrulhaId],
+          };
+        }),
+      }));
+    },
+    [mutateData],
+  );
+
+  const addAjustePontuacao = useCallback(
+    (patrulhaId: string, pontos: number, motivo: string) => {
+      const limpo = motivo.trim();
+      if (!limpo || pontos === 0) return;
+      mutateData((prev) => ({
+        ...prev,
+        ajustesPontuacao: [
+          {
+            id: gerarId(),
+            patrulhaId,
+            pontos,
+            motivo: limpo,
+            created_at: new Date().toISOString(),
+          },
+          ...prev.ajustesPontuacao,
+        ],
+      }));
+    },
+    [mutateData],
+  );
+
+  const deleteAjustePontuacao = useCallback(
+    (id: string) => {
+      mutateData((prev) => ({
+        ...prev,
+        ajustesPontuacao: prev.ajustesPontuacao.filter((a) => a.id !== id),
+      }));
+    },
+    [mutateData],
+  );
+
+  const resetPontuacoes = useCallback(() => {
+    mutateData((prev) => ({
+      ...prev,
+      tarefas: [],
+      ajustesPontuacao: [],
+    }));
+  }, [mutateData]);
+
+  const setAssinatura = useCallback(
+    (quem: "chefe" | "diretor", dataUrl: string) => {
+      mutateData((prev) => ({
+        ...prev,
+        assinaturas: { ...prev.assinaturas, [quem]: dataUrl },
+      }));
+    },
+    [mutateData],
+  );
+
+  const exportBackup = useCallback(() => JSON.stringify(data, null, 2), [data]);
+
+  const importBackup = useCallback(
+    (json: string) => {
+      const parsed = JSON.parse(json);
+      mutateData(() => normalizarDados(parsed));
+    },
+    [mutateData],
+  );
+
+  return (
+    <LocalStoreContext.Provider
+      value={{
+        data,
+        addPatrulha,
+        renamePatrulha,
+        deletePatrulha,
+        addJovem,
+        updateJovem,
+        deleteJovem,
+        saveAtividade,
+        deleteAtividade,
+        clearAtividades,
+        addMaterial,
+        toggleMaterial,
+        deleteMaterial,
+        saveChamada,
+        deleteChamada,
+        clearChamadas,
+        saveTarefa,
+        deleteTarefa,
+        toggleTarefaConcluida,
+        addAjustePontuacao,
+        deleteAjustePontuacao,
+        resetPontuacoes,
+        setAssinatura,
+        exportBackup,
+        importBackup,
+        syncConfig,
+        syncStatus,
+        syncError,
+        updateSyncConfig,
+        syncPushNow: executarPush,
+        syncPullNow,
+      }}
+    >
+      {children}
+    </LocalStoreContext.Provider>
+  );
+}
+
+export function useLocalStore() {
+  const ctx = useContext(LocalStoreContext);
+  if (!ctx) throw new Error("useLocalStore deve ser usado dentro de LocalStoreProvider");
+  return ctx;
+}
