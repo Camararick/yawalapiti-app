@@ -14,18 +14,13 @@ import { Button } from "@/components/ui/button";
 import { fmtData } from "@/lib/data-format";
 import {
   distribuirEntradaCaixa,
+  obterDetalhesPatrulhasMovimentacao,
   useLocalStore,
   type CaixaDestino,
   type MovimentacaoCaixaItem,
 } from "@/lib/local-store";
 
 const inputCls = "w-full border rounded-md px-3 py-2 text-base bg-background";
-
-const ROTULO_CAIXA: Record<CaixaDestino, string> = {
-  escotistas: "Escotistas",
-  tropa: "Tropa",
-  patrulhas: "Patrulhas",
-};
 
 const FORMATADOR_BRL = new Intl.NumberFormat("pt-BR", {
   style: "currency",
@@ -80,6 +75,28 @@ function parseValorParaCentavos(
   return negativo ? -centavos : centavos;
 }
 
+/**
+ * Representa a opção selecionada no dropdown de retirada:
+ * "escotistas" | "tropa" | "patrulha:<patrulhaId>"
+ */
+function parseSelecaoRetirada(sel: string): { destino: CaixaDestino; patrulhaId?: string } {
+  if (sel === "escotistas") return { destino: "escotistas" };
+  if (sel === "tropa") return { destino: "tropa" };
+  if (sel.startsWith("patrulha:")) {
+    return { destino: "patrulhas", patrulhaId: sel.slice("patrulha:".length) };
+  }
+  return { destino: "tropa" };
+}
+
+function selecaoDeMovimentacao(m: MovimentacaoCaixaItem, fallbackPatId: string): string {
+  if (m.destino === "escotistas") return "escotistas";
+  if (m.destino === "tropa") return "tropa";
+  if (m.destino === "patrulhas") {
+    return `patrulha:${m.patrulhaId || fallbackPatId}`;
+  }
+  return "tropa";
+}
+
 export function CaixaPanel() {
   const {
     data,
@@ -90,20 +107,24 @@ export function CaixaPanel() {
     deleteMovimentacaoCaixa,
   } = useLocalStore();
 
+  const patrulhaIds = useMemo(() => data.patrulhas.map((p) => p.id), [data.patrulhas]);
+  const nomePatrulha = (id?: string) =>
+    id ? (data.patrulhas.find((p) => p.id === id)?.nome ?? "Patrulha") : "Patrulhas";
+
   const [modo, setModo] = useState<"entrada" | "retirada">("entrada");
   const [valorEntrada, setValorEntrada] = useState("");
   const [descricaoEntrada, setDescricaoEntrada] = useState("");
-  const [destinoRetirada, setDestinoRetirada] = useState<CaixaDestino>("tropa");
+  const [selecaoRetirada, setSelecaoRetirada] = useState<string>("tropa");
   const [valorRetirada, setValorRetirada] = useState("");
   const [descricaoRetirada, setDescricaoRetirada] = useState("");
   const [erro, setErro] = useState<string | null>(null);
   const [pagina, setPagina] = useState(1);
 
-  // Edição personalizada dos saldos dos 3 caixas
+  // Edição personalizada dos saldos (Escotistas, Tropa e cada Patrulha)
   const [editandoSaldos, setEditandoSaldos] = useState(false);
   const [editEscotistas, setEditEscotistas] = useState("");
   const [editTropa, setEditTropa] = useState("");
-  const [editPatrulhas, setEditPatrulhas] = useState("");
+  const [editPatrulhas, setEditPatrulhas] = useState<Record<string, string>>({});
   const [editMotivo, setEditMotivo] = useState("");
   const [editErro, setEditErro] = useState<string | null>(null);
 
@@ -111,34 +132,58 @@ export function CaixaPanel() {
   const [editMovId, setEditMovId] = useState<string | null>(null);
   const [editMovTipo, setEditMovTipo] = useState<"entrada" | "retirada" | "ajuste">("entrada");
   const [editMovValor, setEditMovValor] = useState("");
-  const [editMovDestino, setEditMovDestino] = useState<CaixaDestino>("tropa");
+  const [editMovSelecao, setEditMovSelecao] = useState<string>("tropa");
   const [editMovEsc, setEditMovEsc] = useState("");
   const [editMovTro, setEditMovTro] = useState("");
-  const [editMovPat, setEditMovPat] = useState("");
+  const [editMovPatMap, setEditMovPatMap] = useState<Record<string, string>>({});
   const [editMovDesc, setEditMovDesc] = useState("");
   const [editMovErro, setEditMovErro] = useState<string | null>(null);
 
   const saldos = useMemo(() => {
     let escotistas = 0;
     let tropa = 0;
-    let patrulhas = 0;
+    const porPatrulha: Record<string, number> = {};
+    for (const id of patrulhaIds) porPatrulha[id] = 0;
+
     for (const m of data.caixaMovimentacoes) {
       escotistas += m.escotistasCentavos;
       tropa += m.tropaCentavos;
-      patrulhas += m.patrulhasCentavos;
+      const det = obterDetalhesPatrulhasMovimentacao(m, patrulhaIds);
+      for (const [pid, val] of Object.entries(det)) {
+        if (pid in porPatrulha) {
+          porPatrulha[pid] += val;
+        }
+      }
     }
+
+    const totalPatrulhas = Object.values(porPatrulha).reduce((acc, v) => acc + v, 0);
     return {
       escotistas,
       tropa,
-      patrulhas,
-      total: escotistas + tropa + patrulhas,
+      porPatrulha,
+      totalPatrulhas,
+      total: escotistas + tropa + totalPatrulhas,
     };
-  }, [data.caixaMovimentacoes]);
+  }, [data.caixaMovimentacoes, patrulhaIds]);
+
+  function saldoDaSelecao(sel: string): { label: string; saldo: number } {
+    const { destino, patrulhaId } = parseSelecaoRetirada(sel);
+    if (destino === "escotistas") return { label: "Escotistas", saldo: saldos.escotistas };
+    if (destino === "tropa") return { label: "Tropa", saldo: saldos.tropa };
+    return {
+      label: `Patrulha ${nomePatrulha(patrulhaId)}`,
+      saldo: patrulhaId ? (saldos.porPatrulha[patrulhaId] ?? 0) : 0,
+    };
+  }
 
   function abrirEdicaoSaldos() {
     setEditEscotistas(centavosParaInput(saldos.escotistas));
     setEditTropa(centavosParaInput(saldos.tropa));
-    setEditPatrulhas(centavosParaInput(saldos.patrulhas));
+    const mapa: Record<string, string> = {};
+    for (const p of data.patrulhas) {
+      mapa[p.id] = centavosParaInput(saldos.porPatrulha[p.id] ?? 0);
+    }
+    setEditPatrulhas(mapa);
     setEditMotivo("");
     setEditErro(null);
     setEditandoSaldos(true);
@@ -149,12 +194,19 @@ export function CaixaPanel() {
     setEditErro(null);
     const esc = parseValorParaCentavos(editEscotistas, true);
     const tro = parseValorParaCentavos(editTropa, true);
-    const pat = parseValorParaCentavos(editPatrulhas, true);
-    if (esc === null || tro === null || pat === null) {
+    if (esc === null || tro === null) {
       return setEditErro("Informe valores válidos (zero ou maiores, ex.: 150,00).");
     }
+    const patrulhasSaldos: Record<string, number> = {};
+    for (const p of data.patrulhas) {
+      const val = parseValorParaCentavos(editPatrulhas[p.id] ?? "0,00", true);
+      if (val === null) {
+        return setEditErro(`Informe um valor válido para a patrulha ${p.nome}.`);
+      }
+      patrulhasSaldos[p.id] = val;
+    }
     setSaldosCaixa(
-      { escotistasCentavos: esc, tropaCentavos: tro, patrulhasCentavos: pat },
+      { escotistasCentavos: esc, tropaCentavos: tro, patrulhasSaldos },
       editMotivo,
     );
     setEditandoSaldos(false);
@@ -162,13 +214,18 @@ export function CaixaPanel() {
   }
 
   function iniciarEdicaoMovimentacao(m: MovimentacaoCaixaItem) {
+    const det = obterDetalhesPatrulhasMovimentacao(m, patrulhaIds);
+    const patMap: Record<string, string> = {};
+    for (const p of data.patrulhas) {
+      patMap[p.id] = centavosParaInput(det[p.id] ?? 0);
+    }
     setEditMovId(m.id);
     setEditMovTipo(m.tipo);
     setEditMovValor(centavosParaInput(m.valorCentavos));
-    setEditMovDestino(m.destino ?? "tropa");
+    setEditMovSelecao(selecaoDeMovimentacao(m, data.patrulhas[0]?.id ?? ""));
     setEditMovEsc(centavosParaInput(m.escotistasCentavos));
     setEditMovTro(centavosParaInput(m.tropaCentavos));
-    setEditMovPat(centavosParaInput(m.patrulhasCentavos));
+    setEditMovPatMap(patMap);
     setEditMovDesc(m.descricao);
     setEditMovErro(null);
   }
@@ -201,22 +258,27 @@ export function CaixaPanel() {
       if (!centavos) {
         return setEditMovErro("Informe um valor válido maior que zero.");
       }
-      // Saldo disponível no caixa escolhido desconsiderando o valor original desta retirada
-      const saldoSemOriginal =
-        saldos[editMovDestino] -
-        (editMovDestino === "escotistas"
+      const { destino, patrulhaId } = parseSelecaoRetirada(editMovSelecao);
+      const { label, saldo } = saldoDaSelecao(editMovSelecao);
+      const detOrig = obterDetalhesPatrulhasMovimentacao(original, patrulhaIds);
+      const contribuicaoOriginal =
+        destino === "escotistas"
           ? original.escotistasCentavos
-          : editMovDestino === "tropa"
+          : destino === "tropa"
             ? original.tropaCentavos
-            : original.patrulhasCentavos);
+            : patrulhaId
+              ? (detOrig[patrulhaId] ?? 0)
+              : 0;
+      const saldoSemOriginal = saldo - contribuicaoOriginal;
       if (centavos > saldoSemOriginal) {
         return setEditMovErro(
-          `Saldo insuficiente em ${ROTULO_CAIXA[editMovDestino]} (disponível: ${fmtBRL(saldoSemOriginal)}).`,
+          `Saldo insuficiente em ${label} (disponível: ${fmtBRL(saldoSemOriginal)}).`,
         );
       }
       updateMovimentacaoCaixa(original.id, {
         tipo: "retirada",
-        destino: editMovDestino,
+        destino,
+        patrulhaId,
         valorCentavos: centavos,
         descricao: editMovDesc,
       });
@@ -226,15 +288,22 @@ export function CaixaPanel() {
 
     const esc = parseValorParaCentavos(editMovEsc, true, true);
     const tro = parseValorParaCentavos(editMovTro, true, true);
-    const pat = parseValorParaCentavos(editMovPat, true, true);
-    if (esc === null || tro === null || pat === null) {
+    if (esc === null || tro === null) {
       return setEditMovErro("Informe valores válidos para os ajustes (ex.: 50,00 ou -10,00).");
+    }
+    const patrulhasDetalhes: Record<string, number> = {};
+    for (const p of data.patrulhas) {
+      const val = parseValorParaCentavos(editMovPatMap[p.id] ?? "0,00", true, true);
+      if (val === null) {
+        return setEditMovErro(`Informe um valor de ajuste válido para ${p.nome}.`);
+      }
+      patrulhasDetalhes[p.id] = val;
     }
     updateMovimentacaoCaixa(original.id, {
       tipo: "ajuste",
       escotistasCentavos: esc,
       tropaCentavos: tro,
-      patrulhasCentavos: pat,
+      patrulhasDetalhes,
       descricao: editMovDesc,
     });
     setEditMovId(null);
@@ -242,13 +311,13 @@ export function CaixaPanel() {
 
   const centavosEntradaPreview = parseValorParaCentavos(valorEntrada);
   const previaDistribuicao = centavosEntradaPreview
-    ? distribuirEntradaCaixa(centavosEntradaPreview)
+    ? distribuirEntradaCaixa(centavosEntradaPreview, patrulhaIds)
     : null;
 
   const centavosEditEntradaPreview =
     editMovId && editMovTipo === "entrada" ? parseValorParaCentavos(editMovValor) : null;
   const previaEditEntrada = centavosEditEntradaPreview
-    ? distribuirEntradaCaixa(centavosEditEntradaPreview)
+    ? distribuirEntradaCaixa(centavosEditEntradaPreview, patrulhaIds)
     : null;
 
   function registrarEntrada(e: React.FormEvent) {
@@ -271,13 +340,12 @@ export function CaixaPanel() {
     if (!centavos) {
       return setErro("Informe um valor válido maior que zero (ex.: 25,00).");
     }
-    const saldoDisponivel = saldos[destinoRetirada];
-    if (centavos > saldoDisponivel) {
-      return setErro(
-        `Saldo insuficiente em ${ROTULO_CAIXA[destinoRetirada]} (disponível: ${fmtBRL(saldoDisponivel)}).`,
-      );
+    const { destino, patrulhaId } = parseSelecaoRetirada(selecaoRetirada);
+    const { label, saldo } = saldoDaSelecao(selecaoRetirada);
+    if (centavos > saldo) {
+      return setErro(`Saldo insuficiente em ${label} (disponível: ${fmtBRL(saldo)}).`);
     }
-    addRetiradaCaixa(destinoRetirada, centavos, descricaoRetirada);
+    addRetiradaCaixa(destino, centavos, descricaoRetirada, patrulhaId);
     setValorRetirada("");
     setDescricaoRetirada("");
     setPagina(1);
@@ -291,6 +359,30 @@ export function CaixaPanel() {
     paginaAtual * porPagina,
   );
 
+  function descreverMovimentacao(m: MovimentacaoCaixaItem): string {
+    const det = obterDetalhesPatrulhasMovimentacao(m, patrulhaIds);
+    if (m.tipo === "entrada") {
+      const porPat =
+        patrulhaIds.length > 0
+          ? (det[patrulhaIds[0]!] ?? Math.floor(m.patrulhasCentavos / patrulhaIds.length))
+          : 0;
+      return `Escotistas ${fmtBRL(m.escotistasCentavos)} · Tropa ${fmtBRL(m.tropaCentavos)} · Patrulhas ${fmtBRL(m.patrulhasCentavos)} (${fmtBRL(porPat)} cada)`;
+    }
+    if (m.tipo === "retirada") {
+      if (m.destino === "escotistas") return "Retirado de: Escotistas";
+      if (m.destino === "tropa") return "Retirado de: Tropa";
+      return `Retirado de: Patrulha ${nomePatrulha(m.patrulhaId)}`;
+    }
+    const partes: string[] = [];
+    if (m.escotistasCentavos !== 0) partes.push(`Escotistas ${fmtBRLDelta(m.escotistasCentavos)}`);
+    if (m.tropaCentavos !== 0) partes.push(`Tropa ${fmtBRLDelta(m.tropaCentavos)}`);
+    for (const p of data.patrulhas) {
+      const v = det[p.id] ?? 0;
+      if (v !== 0) partes.push(`${p.nome} ${fmtBRLDelta(v)}`);
+    }
+    return partes.length > 0 ? partes.join(" · ") : "Sem alteração de saldo";
+  }
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-start justify-between gap-3">
@@ -299,7 +391,7 @@ export function CaixaPanel() {
             <Wallet className="w-6 h-6" /> Caixa da Seção
           </h1>
           <p className="text-xs text-muted-foreground">
-            Divisão automática: Escotistas (30%), Tropa (40%) e Patrulhas (30%)
+            Escotistas (30%), Tropa (40%) e Patrulhas (30% dividido igualmente)
           </p>
         </div>
         <Button
@@ -319,16 +411,16 @@ export function CaixaPanel() {
         </Button>
       </div>
 
-      {/* Formulário de edição personalizada dos 3 caixas */}
+      {/* Formulário de edição personalizada dos caixas */}
       {editandoSaldos && (
         <form onSubmit={salvarSaldosEditados} className="bg-card border rounded-lg p-4 space-y-3">
           <div>
             <h2 className="font-serif text-lg text-primary">Editar valores dos caixas</h2>
             <p className="text-xs text-muted-foreground">
-              Defina manualmente o saldo atual de cada caixa (útil para saldo inicial ou ajustes).
+              Defina manualmente o saldo atual de Escotistas, Tropa e de cada patrulha.
             </p>
           </div>
-          <div className="grid sm:grid-cols-3 gap-3">
+          <div className="grid sm:grid-cols-2 gap-3">
             <label className="block text-sm">
               Escotistas (R$)
               <input
@@ -355,19 +447,26 @@ export function CaixaPanel() {
                 }}
               />
             </label>
-            <label className="block text-sm">
-              Patrulhas (R$)
-              <input
-                required
-                inputMode="decimal"
-                className={`${inputCls} mt-1`}
-                value={editPatrulhas}
-                onChange={(e) => {
-                  setEditPatrulhas(e.target.value);
-                  setEditErro(null);
-                }}
-              />
-            </label>
+          </div>
+          <div className="pt-1 border-t space-y-2">
+            <div className="text-xs font-medium text-muted-foreground">Patrulhas (R$)</div>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              {data.patrulhas.map((p) => (
+                <label key={p.id} className="block text-sm">
+                  {p.nome}
+                  <input
+                    required
+                    inputMode="decimal"
+                    className={`${inputCls} mt-1`}
+                    value={editPatrulhas[p.id] ?? "0,00"}
+                    onChange={(e) => {
+                      setEditPatrulhas((prev) => ({ ...prev, [p.id]: e.target.value }));
+                      setEditErro(null);
+                    }}
+                  />
+                </label>
+              ))}
+            </div>
           </div>
           <label className="block text-sm">
             Motivo / descrição (opcional)
@@ -405,22 +504,39 @@ export function CaixaPanel() {
           <Wallet className="w-8 h-8 opacity-80 shrink-0" />
         </div>
 
-        <div className="grid grid-cols-3 gap-2.5 sm:gap-3">
-          {(
-            [
-              { id: "escotistas", label: "Escotistas", pct: "30%", valor: saldos.escotistas },
-              { id: "tropa", label: "Tropa", pct: "40%", valor: saldos.tropa },
-              { id: "patrulhas", label: "Patrulhas", pct: "30%", valor: saldos.patrulhas },
-            ] as const
-          ).map((item) => (
-            <div key={item.id} className="bg-card border rounded-lg p-3 text-center space-y-0.5">
-              <div className="font-serif text-sm sm:text-base font-semibold text-primary truncate">
-                {item.label}
-              </div>
-              <div className="text-[11px] text-muted-foreground">{item.pct}</div>
-              <div className="text-base sm:text-xl font-bold pt-1">{fmtBRL(item.valor)}</div>
+        <div className="grid grid-cols-2 gap-3">
+          <div className="bg-card border rounded-lg p-3.5 text-center space-y-0.5">
+            <div className="font-serif text-base font-semibold text-primary">Escotistas</div>
+            <div className="text-[11px] text-muted-foreground">30%</div>
+            <div className="text-xl font-bold pt-1">{fmtBRL(saldos.escotistas)}</div>
+          </div>
+          <div className="bg-card border rounded-lg p-3.5 text-center space-y-0.5">
+            <div className="font-serif text-base font-semibold text-primary">Tropa</div>
+            <div className="text-[11px] text-muted-foreground">40%</div>
+            <div className="text-xl font-bold pt-1">{fmtBRL(saldos.tropa)}</div>
+          </div>
+        </div>
+
+        <div className="bg-card border rounded-lg p-3.5 space-y-2.5">
+          <div className="flex items-center justify-between">
+            <div className="font-serif text-base font-semibold text-primary">
+              Patrulhas{" "}
+              <span className="font-sans text-xs font-normal text-muted-foreground">
+                (30% ÷ {data.patrulhas.length})
+              </span>
             </div>
-          ))}
+            <div className="text-sm font-bold">{fmtBRL(saldos.totalPatrulhas)}</div>
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+            {data.patrulhas.map((p) => (
+              <div key={p.id} className="bg-muted/40 border rounded-md p-2.5 text-center">
+                <div className="text-xs font-medium text-muted-foreground truncate">{p.nome}</div>
+                <div className="text-base font-bold mt-0.5">
+                  {fmtBRL(saldos.porPatrulha[p.id] ?? 0)}
+                </div>
+              </div>
+            ))}
+          </div>
         </div>
       </section>
 
@@ -490,23 +606,23 @@ export function CaixaPanel() {
                 <div className="font-medium text-foreground">
                   Distribuição (arredondado para baixo):
                 </div>
-                <div className="grid grid-cols-3 gap-2 pt-0.5 text-muted-foreground">
+                <div className="grid sm:grid-cols-3 gap-1.5 pt-0.5 text-muted-foreground">
                   <div>
                     Escotistas (30%):{" "}
-                    <strong className="text-foreground block sm:inline">
+                    <strong className="text-foreground">
                       {fmtBRL(previaDistribuicao.escotistasCentavos)}
                     </strong>
                   </div>
                   <div>
                     Tropa (40%):{" "}
-                    <strong className="text-foreground block sm:inline">
+                    <strong className="text-foreground">
                       {fmtBRL(previaDistribuicao.tropaCentavos)}
                     </strong>
                   </div>
                   <div>
-                    Patrulhas (30%):{" "}
-                    <strong className="text-foreground block sm:inline">
-                      {fmtBRL(previaDistribuicao.patrulhasCentavos)}
+                    Cada patrulha ({data.patrulhas.length}×):{" "}
+                    <strong className="text-foreground">
+                      {fmtBRL(previaDistribuicao.porPatrulhaCentavos)}
                     </strong>
                   </div>
                 </div>
@@ -526,19 +642,25 @@ export function CaixaPanel() {
                 Retirar de qual caixa *
                 <select
                   className={`${inputCls} mt-1`}
-                  value={destinoRetirada}
+                  value={selecaoRetirada}
                   onChange={(e) => {
-                    setDestinoRetirada(e.target.value as CaixaDestino);
+                    setSelecaoRetirada(e.target.value);
                     setErro(null);
                   }}
                 >
-                  <option value="escotistas">
-                    Escotistas (saldo: {fmtBRL(saldos.escotistas)})
-                  </option>
-                  <option value="tropa">Tropa (saldo: {fmtBRL(saldos.tropa)})</option>
-                  <option value="patrulhas">
-                    Patrulhas (saldo: {fmtBRL(saldos.patrulhas)})
-                  </option>
+                  <optgroup label="Seção">
+                    <option value="escotistas">
+                      Escotistas (saldo: {fmtBRL(saldos.escotistas)})
+                    </option>
+                    <option value="tropa">Tropa (saldo: {fmtBRL(saldos.tropa)})</option>
+                  </optgroup>
+                  <optgroup label="Patrulhas">
+                    {data.patrulhas.map((p) => (
+                      <option key={p.id} value={`patrulha:${p.id}`}>
+                        {p.nome} (saldo: {fmtBRL(saldos.porPatrulha[p.id] ?? 0)})
+                      </option>
+                    ))}
+                  </optgroup>
                 </select>
               </label>
               <label className="block text-sm">
@@ -638,9 +760,9 @@ export function CaixaPanel() {
                                 <strong className="text-foreground">
                                   {fmtBRL(previaEditEntrada.tropaCentavos)}
                                 </strong>{" "}
-                                · Patrulhas{" "}
+                                · Cada patrulha{" "}
                                 <strong className="text-foreground">
-                                  {fmtBRL(previaEditEntrada.patrulhasCentavos)}
+                                  {fmtBRL(previaEditEntrada.porPatrulhaCentavos)}
                                 </strong>
                               </div>
                             )}
@@ -654,15 +776,23 @@ export function CaixaPanel() {
                                 Caixa
                                 <select
                                   className={`${inputCls} mt-1 text-sm`}
-                                  value={editMovDestino}
+                                  value={editMovSelecao}
                                   onChange={(e) => {
-                                    setEditMovDestino(e.target.value as CaixaDestino);
+                                    setEditMovSelecao(e.target.value);
                                     setEditMovErro(null);
                                   }}
                                 >
-                                  <option value="escotistas">Escotistas</option>
-                                  <option value="tropa">Tropa</option>
-                                  <option value="patrulhas">Patrulhas</option>
+                                  <optgroup label="Seção">
+                                    <option value="escotistas">Escotistas</option>
+                                    <option value="tropa">Tropa</option>
+                                  </optgroup>
+                                  <optgroup label="Patrulhas">
+                                    {data.patrulhas.map((p) => (
+                                      <option key={p.id} value={`patrulha:${p.id}`}>
+                                        {p.nome}
+                                      </option>
+                                    ))}
+                                  </optgroup>
                                 </select>
                               </label>
                               <label className="block text-xs">
@@ -692,7 +822,7 @@ export function CaixaPanel() {
 
                         {editMovTipo === "ajuste" && (
                           <>
-                            <div className="grid sm:grid-cols-3 gap-2.5">
+                            <div className="grid sm:grid-cols-2 gap-2.5">
                               <label className="block text-xs">
                                 Ajuste Escotistas (R$)
                                 <input
@@ -719,19 +849,26 @@ export function CaixaPanel() {
                                   }}
                                 />
                               </label>
-                              <label className="block text-xs">
-                                Ajuste Patrulhas (R$)
-                                <input
-                                  required
-                                  inputMode="decimal"
-                                  className={`${inputCls} mt-1 text-sm`}
-                                  value={editMovPat}
-                                  onChange={(e) => {
-                                    setEditMovPat(e.target.value);
-                                    setEditMovErro(null);
-                                  }}
-                                />
-                              </label>
+                            </div>
+                            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                              {data.patrulhas.map((p) => (
+                                <label key={p.id} className="block text-xs">
+                                  Ajuste {p.nome}
+                                  <input
+                                    required
+                                    inputMode="decimal"
+                                    className={`${inputCls} mt-1 text-sm`}
+                                    value={editMovPatMap[p.id] ?? "0,00"}
+                                    onChange={(e) => {
+                                      setEditMovPatMap((prev) => ({
+                                        ...prev,
+                                        [p.id]: e.target.value,
+                                      }));
+                                      setEditMovErro(null);
+                                    }}
+                                  />
+                                </label>
+                              ))}
                             </div>
                             <label className="block text-xs">
                               Descrição
@@ -782,13 +919,7 @@ export function CaixaPanel() {
                         · {m.descricao}
                       </div>
                       <div className="text-xs text-muted-foreground">
-                        {m.tipo === "entrada"
-                          ? `Escotistas ${fmtBRL(m.escotistasCentavos)} · Tropa ${fmtBRL(m.tropaCentavos)} · Patrulhas ${fmtBRL(m.patrulhasCentavos)}`
-                          : m.tipo === "retirada"
-                            ? `Retirado de: ${m.destino ? ROTULO_CAIXA[m.destino] : ""}`
-                            : `Escotistas ${fmtBRLDelta(m.escotistasCentavos)} · Tropa ${fmtBRLDelta(m.tropaCentavos)} · Patrulhas ${fmtBRLDelta(m.patrulhasCentavos)}`}
-                        {" · "}
-                        {fmtData(m.created_at)}
+                        {descreverMovimentacao(m)} · {fmtData(m.created_at)}
                       </div>
                     </div>
                     <div className="flex items-center shrink-0">

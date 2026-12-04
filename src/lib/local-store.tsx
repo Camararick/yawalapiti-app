@@ -79,7 +79,11 @@ export interface MovimentacaoCaixaItem {
   escotistasCentavos: number;
   tropaCentavos: number;
   patrulhasCentavos: number;
+  /** Distribuição/alteração individual em centavos por patrulhaId */
+  patrulhasDetalhes?: Record<string, number>;
   destino?: CaixaDestino;
+  /** Preenchido quando tipo === "retirada" e destino === "patrulhas" */
+  patrulhaId?: string;
   descricao: string;
   created_at: string;
 }
@@ -165,16 +169,55 @@ function normalizarDados(raw: unknown): LocalStoreData {
 }
 
 /**
- * Distribui um valor em centavos entre Escotistas (30%), Tropa (40%) e Patrulhas (30%),
- * respeitando sempre o arredondamento para baixo em centavos.
+ * Distribui um valor em centavos entre Escotistas (30%), Tropa (40%) e Patrulhas (30% dividido
+ * igualmente entre as patrulhas), respeitando sempre o arredondamento para baixo em centavos.
  */
-export function distribuirEntradaCaixa(valorCentavos: number) {
+export function distribuirEntradaCaixa(
+  valorCentavos: number,
+  patrulhaIds: string[] = PATRULHAS_PADRAO.map((p) => p.id),
+) {
   const base = Math.max(0, Math.floor(valorCentavos));
+  const escotistasCentavos = Math.floor((base * 30) / 100);
+  const tropaCentavos = Math.floor((base * 40) / 100);
+  const totalPatrulhasBruto = Math.floor((base * 30) / 100);
+  const qtd = patrulhaIds.length;
+  const porPatrulhaCentavos = qtd > 0 ? Math.floor(totalPatrulhasBruto / qtd) : 0;
+  const patrulhasDetalhes: Record<string, number> = {};
+  for (const id of patrulhaIds) {
+    patrulhasDetalhes[id] = porPatrulhaCentavos;
+  }
   return {
-    escotistasCentavos: Math.floor((base * 30) / 100),
-    tropaCentavos: Math.floor((base * 40) / 100),
-    patrulhasCentavos: Math.floor((base * 30) / 100),
+    escotistasCentavos,
+    tropaCentavos,
+    porPatrulhaCentavos,
+    patrulhasCentavos: porPatrulhaCentavos * qtd,
+    patrulhasDetalhes,
   };
+}
+
+/**
+ * Resolve os valores por patrulha de uma movimentação, mantendo compatibilidade
+ * com lançamentos antigos que tinham apenas patrulhasCentavos agregado.
+ */
+export function obterDetalhesPatrulhasMovimentacao(
+  m: MovimentacaoCaixaItem,
+  patrulhaIds: string[],
+): Record<string, number> {
+  if (m.patrulhasDetalhes && Object.keys(m.patrulhasDetalhes).length > 0) {
+    return m.patrulhasDetalhes;
+  }
+  const out: Record<string, number> = {};
+  if (m.patrulhaId) {
+    out[m.patrulhaId] = m.patrulhasCentavos;
+    return out;
+  }
+  if (m.patrulhasCentavos !== 0 && patrulhaIds.length > 0) {
+    const porPatrulha = Math.trunc(m.patrulhasCentavos / patrulhaIds.length);
+    for (const id of patrulhaIds) {
+      out[id] = porPatrulha;
+    }
+  }
+  return out;
 }
 
 function carregarDoStorage(): LocalStoreData {
@@ -217,21 +260,36 @@ interface LocalStoreContextValue {
   resetPontuacoes: () => void;
   // Caixa da seção
   addEntradaCaixa: (valorCentavos: number, descricao: string) => void;
-  addRetiradaCaixa: (destino: CaixaDestino, valorCentavos: number, descricao: string) => void;
+  addRetiradaCaixa: (
+    destino: CaixaDestino,
+    valorCentavos: number,
+    descricao: string,
+    patrulhaId?: string,
+  ) => void;
   setSaldosCaixa: (
-    saldos: { escotistasCentavos: number; tropaCentavos: number; patrulhasCentavos: number },
+    saldos: {
+      escotistasCentavos: number;
+      tropaCentavos: number;
+      patrulhasSaldos: Record<string, number>;
+    },
     descricao?: string,
   ) => void;
   updateMovimentacaoCaixa: (
     id: string,
     payload:
       | { tipo: "entrada"; valorCentavos: number; descricao: string }
-      | { tipo: "retirada"; destino: CaixaDestino; valorCentavos: number; descricao: string }
+      | {
+          tipo: "retirada";
+          destino: CaixaDestino;
+          patrulhaId?: string;
+          valorCentavos: number;
+          descricao: string;
+        }
       | {
           tipo: "ajuste";
           escotistasCentavos: number;
           tropaCentavos: number;
-          patrulhasCentavos: number;
+          patrulhasDetalhes: Record<string, number>;
           descricao: string;
         },
   ) => void;
@@ -801,29 +859,36 @@ export function LocalStoreProvider({ children }: { children: ReactNode }) {
     (valorCentavos: number, descricao: string) => {
       const base = Math.floor(valorCentavos);
       if (base <= 0) return;
-      const dist = distribuirEntradaCaixa(base);
-      const mov: MovimentacaoCaixaItem = {
-        id: gerarId(),
-        tipo: "entrada",
-        valorCentavos: base,
-        escotistasCentavos: dist.escotistasCentavos,
-        tropaCentavos: dist.tropaCentavos,
-        patrulhasCentavos: dist.patrulhasCentavos,
-        descricao: descricao.trim() || "Entrada em caixa",
-        created_at: new Date().toISOString(),
-      };
-      mutateData((prev) => ({
-        ...prev,
-        caixaMovimentacoes: [mov, ...prev.caixaMovimentacoes],
-      }));
+      mutateData((prev) => {
+        const patrulhaIds = prev.patrulhas.map((p) => p.id);
+        const dist = distribuirEntradaCaixa(base, patrulhaIds);
+        const mov: MovimentacaoCaixaItem = {
+          id: gerarId(),
+          tipo: "entrada",
+          valorCentavos: base,
+          escotistasCentavos: dist.escotistasCentavos,
+          tropaCentavos: dist.tropaCentavos,
+          patrulhasCentavos: dist.patrulhasCentavos,
+          patrulhasDetalhes: dist.patrulhasDetalhes,
+          descricao: descricao.trim() || "Entrada em caixa",
+          created_at: new Date().toISOString(),
+        };
+        return {
+          ...prev,
+          caixaMovimentacoes: [mov, ...prev.caixaMovimentacoes],
+        };
+      });
     },
     [mutateData],
   );
 
   const addRetiradaCaixa = useCallback(
-    (destino: CaixaDestino, valorCentavos: number, descricao: string) => {
+    (destino: CaixaDestino, valorCentavos: number, descricao: string, patrulhaId?: string) => {
       const base = Math.floor(valorCentavos);
       if (base <= 0) return;
+      if (destino === "patrulhas" && !patrulhaId) return;
+      const patrulhasDetalhes =
+        destino === "patrulhas" && patrulhaId ? { [patrulhaId]: -base } : undefined;
       const mov: MovimentacaoCaixaItem = {
         id: gerarId(),
         tipo: "retirada",
@@ -831,7 +896,9 @@ export function LocalStoreProvider({ children }: { children: ReactNode }) {
         escotistasCentavos: destino === "escotistas" ? -base : 0,
         tropaCentavos: destino === "tropa" ? -base : 0,
         patrulhasCentavos: destino === "patrulhas" ? -base : 0,
+        patrulhasDetalhes,
         destino,
+        patrulhaId: destino === "patrulhas" ? patrulhaId : undefined,
         descricao: descricao.trim() || "Retirada de caixa",
         created_at: new Date().toISOString(),
       };
@@ -845,30 +912,53 @@ export function LocalStoreProvider({ children }: { children: ReactNode }) {
 
   const setSaldosCaixa = useCallback(
     (
-      novos: { escotistasCentavos: number; tropaCentavos: number; patrulhasCentavos: number },
+      novos: {
+        escotistasCentavos: number;
+        tropaCentavos: number;
+        patrulhasSaldos: Record<string, number>;
+      },
       descricao?: string,
     ) => {
       mutateData((prev) => {
+        const patrulhaIds = prev.patrulhas.map((p) => p.id);
         let atualEsc = 0;
         let atualTropa = 0;
-        let atualPat = 0;
+        const atualPat: Record<string, number> = {};
+        for (const id of patrulhaIds) atualPat[id] = 0;
+
         for (const m of prev.caixaMovimentacoes) {
           atualEsc += m.escotistasCentavos;
           atualTropa += m.tropaCentavos;
-          atualPat += m.patrulhasCentavos;
+          const det = obterDetalhesPatrulhasMovimentacao(m, patrulhaIds);
+          for (const [pid, val] of Object.entries(det)) {
+            atualPat[pid] = (atualPat[pid] ?? 0) + val;
+          }
         }
+
         const deltaEsc = Math.max(0, Math.floor(novos.escotistasCentavos)) - atualEsc;
         const deltaTropa = Math.max(0, Math.floor(novos.tropaCentavos)) - atualTropa;
-        const deltaPat = Math.max(0, Math.floor(novos.patrulhasCentavos)) - atualPat;
-        if (deltaEsc === 0 && deltaTropa === 0 && deltaPat === 0) return prev;
+        const deltasPat: Record<string, number> = {};
+        let somaDeltasPat = 0;
+        let mudouPat = false;
+
+        for (const id of patrulhaIds) {
+          const alvo = Math.max(0, Math.floor(novos.patrulhasSaldos[id] ?? atualPat[id] ?? 0));
+          const delta = alvo - (atualPat[id] ?? 0);
+          deltasPat[id] = delta;
+          somaDeltasPat += delta;
+          if (delta !== 0) mudouPat = true;
+        }
+
+        if (deltaEsc === 0 && deltaTropa === 0 && !mudouPat) return prev;
 
         const mov: MovimentacaoCaixaItem = {
           id: gerarId(),
           tipo: "ajuste",
-          valorCentavos: Math.abs(deltaEsc + deltaTropa + deltaPat),
+          valorCentavos: Math.abs(deltaEsc + deltaTropa + somaDeltasPat),
           escotistasCentavos: deltaEsc,
           tropaCentavos: deltaTropa,
-          patrulhasCentavos: deltaPat,
+          patrulhasCentavos: somaDeltasPat,
+          patrulhasDetalhes: deltasPat,
           descricao: descricao?.trim() || "Ajuste manual de saldos",
           created_at: new Date().toISOString(),
         };
@@ -886,63 +976,89 @@ export function LocalStoreProvider({ children }: { children: ReactNode }) {
       id: string,
       payload:
         | { tipo: "entrada"; valorCentavos: number; descricao: string }
-        | { tipo: "retirada"; destino: CaixaDestino; valorCentavos: number; descricao: string }
+        | {
+            tipo: "retirada";
+            destino: CaixaDestino;
+            patrulhaId?: string;
+            valorCentavos: number;
+            descricao: string;
+          }
         | {
             tipo: "ajuste";
             escotistasCentavos: number;
             tropaCentavos: number;
-            patrulhasCentavos: number;
+            patrulhasDetalhes: Record<string, number>;
             descricao: string;
           },
     ) => {
-      mutateData((prev) => ({
-        ...prev,
-        caixaMovimentacoes: prev.caixaMovimentacoes.map((m) => {
-          if (m.id !== id) return m;
-          if (payload.tipo === "entrada") {
-            const base = Math.floor(payload.valorCentavos);
-            if (base <= 0) return m;
-            const dist = distribuirEntradaCaixa(base);
+      mutateData((prev) => {
+        const patrulhaIds = prev.patrulhas.map((p) => p.id);
+        return {
+          ...prev,
+          caixaMovimentacoes: prev.caixaMovimentacoes.map((m) => {
+            if (m.id !== id) return m;
+            if (payload.tipo === "entrada") {
+              const base = Math.floor(payload.valorCentavos);
+              if (base <= 0) return m;
+              const dist = distribuirEntradaCaixa(base, patrulhaIds);
+              return {
+                ...m,
+                tipo: "entrada",
+                valorCentavos: base,
+                escotistasCentavos: dist.escotistasCentavos,
+                tropaCentavos: dist.tropaCentavos,
+                patrulhasCentavos: dist.patrulhasCentavos,
+                patrulhasDetalhes: dist.patrulhasDetalhes,
+                destino: undefined,
+                patrulhaId: undefined,
+                descricao: payload.descricao.trim() || "Entrada em caixa",
+              };
+            }
+            if (payload.tipo === "retirada") {
+              const base = Math.floor(payload.valorCentavos);
+              if (base <= 0) return m;
+              if (payload.destino === "patrulhas" && !payload.patrulhaId) return m;
+              const patrulhasDetalhes =
+                payload.destino === "patrulhas" && payload.patrulhaId
+                  ? { [payload.patrulhaId]: -base }
+                  : undefined;
+              return {
+                ...m,
+                tipo: "retirada",
+                valorCentavos: base,
+                escotistasCentavos: payload.destino === "escotistas" ? -base : 0,
+                tropaCentavos: payload.destino === "tropa" ? -base : 0,
+                patrulhasCentavos: payload.destino === "patrulhas" ? -base : 0,
+                patrulhasDetalhes,
+                destino: payload.destino,
+                patrulhaId: payload.destino === "patrulhas" ? payload.patrulhaId : undefined,
+                descricao: payload.descricao.trim() || "Retirada de caixa",
+              };
+            }
+            const esc = Math.trunc(payload.escotistasCentavos);
+            const tro = Math.trunc(payload.tropaCentavos);
+            const detLimpo: Record<string, number> = {};
+            let somaPat = 0;
+            for (const [pid, val] of Object.entries(payload.patrulhasDetalhes)) {
+              const v = Math.trunc(val);
+              detLimpo[pid] = v;
+              somaPat += v;
+            }
             return {
               ...m,
-              tipo: "entrada",
-              valorCentavos: base,
-              escotistasCentavos: dist.escotistasCentavos,
-              tropaCentavos: dist.tropaCentavos,
-              patrulhasCentavos: dist.patrulhasCentavos,
+              tipo: "ajuste",
+              valorCentavos: Math.abs(esc + tro + somaPat),
+              escotistasCentavos: esc,
+              tropaCentavos: tro,
+              patrulhasCentavos: somaPat,
+              patrulhasDetalhes: detLimpo,
               destino: undefined,
-              descricao: payload.descricao.trim() || "Entrada em caixa",
+              patrulhaId: undefined,
+              descricao: payload.descricao.trim() || "Ajuste manual de saldos",
             };
-          }
-          if (payload.tipo === "retirada") {
-            const base = Math.floor(payload.valorCentavos);
-            if (base <= 0) return m;
-            return {
-              ...m,
-              tipo: "retirada",
-              valorCentavos: base,
-              escotistasCentavos: payload.destino === "escotistas" ? -base : 0,
-              tropaCentavos: payload.destino === "tropa" ? -base : 0,
-              patrulhasCentavos: payload.destino === "patrulhas" ? -base : 0,
-              destino: payload.destino,
-              descricao: payload.descricao.trim() || "Retirada de caixa",
-            };
-          }
-          const esc = Math.trunc(payload.escotistasCentavos);
-          const tro = Math.trunc(payload.tropaCentavos);
-          const pat = Math.trunc(payload.patrulhasCentavos);
-          return {
-            ...m,
-            tipo: "ajuste",
-            valorCentavos: Math.abs(esc + tro + pat),
-            escotistasCentavos: esc,
-            tropaCentavos: tro,
-            patrulhasCentavos: pat,
-            destino: undefined,
-            descricao: payload.descricao.trim() || "Ajuste manual de saldos",
-          };
-        }),
-      }));
+          }),
+        };
+      });
     },
     [mutateData],
   );
