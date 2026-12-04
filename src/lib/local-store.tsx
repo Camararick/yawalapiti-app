@@ -70,6 +70,20 @@ export interface AssinaturasData {
   diretor?: string;
 }
 
+export type CaixaDestino = "escotistas" | "tropa" | "patrulhas";
+
+export interface MovimentacaoCaixaItem {
+  id: string;
+  tipo: "entrada" | "retirada";
+  valorCentavos: number;
+  escotistasCentavos: number;
+  tropaCentavos: number;
+  patrulhasCentavos: number;
+  destino?: CaixaDestino;
+  descricao: string;
+  created_at: string;
+}
+
 export interface LocalStoreData {
   version: 1;
   updatedAt?: string;
@@ -81,6 +95,7 @@ export interface LocalStoreData {
   tarefas: TarefaItem[];
   ajustesPontuacao: AjustePontuacaoItem[];
   assinaturas: AssinaturasData;
+  caixaMovimentacoes: MovimentacaoCaixaItem[];
 }
 
 const STORAGE_KEY = "yawalapiti-offline-v1";
@@ -102,6 +117,7 @@ function estadoInicial(): LocalStoreData {
     tarefas: [],
     ajustesPontuacao: [],
     assinaturas: {},
+    caixaMovimentacoes: [],
   };
 }
 
@@ -144,6 +160,20 @@ function normalizarDados(raw: unknown): LocalStoreData {
       : [],
     ajustesPontuacao: Array.isArray(obj.ajustesPontuacao) ? obj.ajustesPontuacao : [],
     assinaturas: obj.assinaturas && typeof obj.assinaturas === "object" ? obj.assinaturas : {},
+    caixaMovimentacoes: Array.isArray(obj.caixaMovimentacoes) ? obj.caixaMovimentacoes : [],
+  };
+}
+
+/**
+ * Distribui um valor em centavos entre Escotistas (30%), Tropa (40%) e Patrulhas (30%),
+ * respeitando sempre o arredondamento para baixo em centavos.
+ */
+export function distribuirEntradaCaixa(valorCentavos: number) {
+  const base = Math.max(0, Math.floor(valorCentavos));
+  return {
+    escotistasCentavos: Math.floor((base * 30) / 100),
+    tropaCentavos: Math.floor((base * 40) / 100),
+    patrulhasCentavos: Math.floor((base * 30) / 100),
   };
 }
 
@@ -185,6 +215,10 @@ interface LocalStoreContextValue {
   addAjustePontuacao: (patrulhaId: string, pontos: number, motivo: string) => void;
   deleteAjustePontuacao: (id: string) => void;
   resetPontuacoes: () => void;
+  // Caixa da seção
+  addEntradaCaixa: (valorCentavos: number, descricao: string) => void;
+  addRetiradaCaixa: (destino: CaixaDestino, valorCentavos: number, descricao: string) => void;
+  deleteMovimentacaoCaixa: (id: string) => void;
   // Assinaturas
   setAssinatura: (quem: "chefe" | "diretor", dataUrl: string) => void;
   // Backup manual
@@ -664,6 +698,62 @@ export function LocalStoreProvider({ children }: { children: ReactNode }) {
     }));
   }, [mutateData]);
 
+  const addEntradaCaixa = useCallback(
+    (valorCentavos: number, descricao: string) => {
+      const base = Math.floor(valorCentavos);
+      if (base <= 0) return;
+      const dist = distribuirEntradaCaixa(base);
+      const mov: MovimentacaoCaixaItem = {
+        id: gerarId(),
+        tipo: "entrada",
+        valorCentavos: base,
+        escotistasCentavos: dist.escotistasCentavos,
+        tropaCentavos: dist.tropaCentavos,
+        patrulhasCentavos: dist.patrulhasCentavos,
+        descricao: descricao.trim() || "Entrada em caixa",
+        created_at: new Date().toISOString(),
+      };
+      mutateData((prev) => ({
+        ...prev,
+        caixaMovimentacoes: [mov, ...prev.caixaMovimentacoes],
+      }));
+    },
+    [mutateData],
+  );
+
+  const addRetiradaCaixa = useCallback(
+    (destino: CaixaDestino, valorCentavos: number, descricao: string) => {
+      const base = Math.floor(valorCentavos);
+      if (base <= 0) return;
+      const mov: MovimentacaoCaixaItem = {
+        id: gerarId(),
+        tipo: "retirada",
+        valorCentavos: base,
+        escotistasCentavos: destino === "escotistas" ? -base : 0,
+        tropaCentavos: destino === "tropa" ? -base : 0,
+        patrulhasCentavos: destino === "patrulhas" ? -base : 0,
+        destino,
+        descricao: descricao.trim() || "Retirada de caixa",
+        created_at: new Date().toISOString(),
+      };
+      mutateData((prev) => ({
+        ...prev,
+        caixaMovimentacoes: [mov, ...prev.caixaMovimentacoes],
+      }));
+    },
+    [mutateData],
+  );
+
+  const deleteMovimentacaoCaixa = useCallback(
+    (id: string) => {
+      mutateData((prev) => ({
+        ...prev,
+        caixaMovimentacoes: prev.caixaMovimentacoes.filter((m) => m.id !== id),
+      }));
+    },
+    [mutateData],
+  );
+
   const setAssinatura = useCallback(
     (quem: "chefe" | "diretor", dataUrl: string) => {
       mutateData((prev) => ({
@@ -709,6 +799,9 @@ export function LocalStoreProvider({ children }: { children: ReactNode }) {
         addAjustePontuacao,
         deleteAjustePontuacao,
         resetPontuacoes,
+        addEntradaCaixa,
+        addRetiradaCaixa,
+        deleteMovimentacaoCaixa,
         setAssinatura,
         exportBackup,
         importBackup,
