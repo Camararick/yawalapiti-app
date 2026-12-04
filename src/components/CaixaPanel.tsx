@@ -16,6 +16,7 @@ import {
   distribuirEntradaCaixa,
   useLocalStore,
   type CaixaDestino,
+  type MovimentacaoCaixaItem,
 } from "@/lib/local-store";
 
 const inputCls = "w-full border rounded-md px-3 py-2 text-base bg-background";
@@ -47,10 +48,24 @@ function centavosParaInput(centavos: number): string {
 /**
  * Converte string digitada pelo usuário (ex.: "50", "50,50", "1.250,00", "50.5")
  * em centavos inteiros. Se allowZero for true, aceita "0" / "0,00".
+ * Se allowNegative for true, aceita também sinal negativo (para editar ajustes).
  */
-function parseValorParaCentavos(raw: string, allowZero = false): number | null {
-  const limpo = raw.trim().replace(/^R\$\s*/i, "").replace(/\s+/g, "");
+function parseValorParaCentavos(
+  raw: string,
+  allowZero = false,
+  allowNegative = false,
+): number | null {
+  let limpo = raw.trim().replace(/^R\$\s*/i, "").replace(/\s+/g, "");
   if (!limpo) return null;
+
+  let negativo = false;
+  if (limpo.startsWith("-")) {
+    if (!allowNegative) return null;
+    negativo = true;
+    limpo = limpo.slice(1);
+  } else if (limpo.startsWith("+")) {
+    limpo = limpo.slice(1);
+  }
 
   let normalizado = limpo;
   if (normalizado.includes(",")) {
@@ -60,8 +75,9 @@ function parseValorParaCentavos(raw: string, allowZero = false): number | null {
 
   const num = Number(normalizado);
   if (!Number.isFinite(num)) return null;
-  if (allowZero ? num < 0 : num <= 0) return null;
-  return Math.round(num * 100);
+  if (!allowNegative && (allowZero ? num < 0 : num <= 0)) return null;
+  const centavos = Math.round(num * 100);
+  return negativo ? -centavos : centavos;
 }
 
 export function CaixaPanel() {
@@ -70,6 +86,7 @@ export function CaixaPanel() {
     addEntradaCaixa,
     addRetiradaCaixa,
     setSaldosCaixa,
+    updateMovimentacaoCaixa,
     deleteMovimentacaoCaixa,
   } = useLocalStore();
 
@@ -89,6 +106,17 @@ export function CaixaPanel() {
   const [editPatrulhas, setEditPatrulhas] = useState("");
   const [editMotivo, setEditMotivo] = useState("");
   const [editErro, setEditErro] = useState<string | null>(null);
+
+  // Edição inline de um lançamento já feito
+  const [editMovId, setEditMovId] = useState<string | null>(null);
+  const [editMovTipo, setEditMovTipo] = useState<"entrada" | "retirada" | "ajuste">("entrada");
+  const [editMovValor, setEditMovValor] = useState("");
+  const [editMovDestino, setEditMovDestino] = useState<CaixaDestino>("tropa");
+  const [editMovEsc, setEditMovEsc] = useState("");
+  const [editMovTro, setEditMovTro] = useState("");
+  const [editMovPat, setEditMovPat] = useState("");
+  const [editMovDesc, setEditMovDesc] = useState("");
+  const [editMovErro, setEditMovErro] = useState<string | null>(null);
 
   const saldos = useMemo(() => {
     let escotistas = 0;
@@ -133,9 +161,94 @@ export function CaixaPanel() {
     setPagina(1);
   }
 
+  function iniciarEdicaoMovimentacao(m: MovimentacaoCaixaItem) {
+    setEditMovId(m.id);
+    setEditMovTipo(m.tipo);
+    setEditMovValor(centavosParaInput(m.valorCentavos));
+    setEditMovDestino(m.destino ?? "tropa");
+    setEditMovEsc(centavosParaInput(m.escotistasCentavos));
+    setEditMovTro(centavosParaInput(m.tropaCentavos));
+    setEditMovPat(centavosParaInput(m.patrulhasCentavos));
+    setEditMovDesc(m.descricao);
+    setEditMovErro(null);
+  }
+
+  function cancelarEdicaoMovimentacao() {
+    setEditMovId(null);
+    setEditMovErro(null);
+  }
+
+  function salvarEdicaoMovimentacao(e: React.FormEvent, original: MovimentacaoCaixaItem) {
+    e.preventDefault();
+    setEditMovErro(null);
+
+    if (editMovTipo === "entrada") {
+      const centavos = parseValorParaCentavos(editMovValor);
+      if (!centavos) {
+        return setEditMovErro("Informe um valor válido maior que zero.");
+      }
+      updateMovimentacaoCaixa(original.id, {
+        tipo: "entrada",
+        valorCentavos: centavos,
+        descricao: editMovDesc,
+      });
+      setEditMovId(null);
+      return;
+    }
+
+    if (editMovTipo === "retirada") {
+      const centavos = parseValorParaCentavos(editMovValor);
+      if (!centavos) {
+        return setEditMovErro("Informe um valor válido maior que zero.");
+      }
+      // Saldo disponível no caixa escolhido desconsiderando o valor original desta retirada
+      const saldoSemOriginal =
+        saldos[editMovDestino] -
+        (editMovDestino === "escotistas"
+          ? original.escotistasCentavos
+          : editMovDestino === "tropa"
+            ? original.tropaCentavos
+            : original.patrulhasCentavos);
+      if (centavos > saldoSemOriginal) {
+        return setEditMovErro(
+          `Saldo insuficiente em ${ROTULO_CAIXA[editMovDestino]} (disponível: ${fmtBRL(saldoSemOriginal)}).`,
+        );
+      }
+      updateMovimentacaoCaixa(original.id, {
+        tipo: "retirada",
+        destino: editMovDestino,
+        valorCentavos: centavos,
+        descricao: editMovDesc,
+      });
+      setEditMovId(null);
+      return;
+    }
+
+    const esc = parseValorParaCentavos(editMovEsc, true, true);
+    const tro = parseValorParaCentavos(editMovTro, true, true);
+    const pat = parseValorParaCentavos(editMovPat, true, true);
+    if (esc === null || tro === null || pat === null) {
+      return setEditMovErro("Informe valores válidos para os ajustes (ex.: 50,00 ou -10,00).");
+    }
+    updateMovimentacaoCaixa(original.id, {
+      tipo: "ajuste",
+      escotistasCentavos: esc,
+      tropaCentavos: tro,
+      patrulhasCentavos: pat,
+      descricao: editMovDesc,
+    });
+    setEditMovId(null);
+  }
+
   const centavosEntradaPreview = parseValorParaCentavos(valorEntrada);
   const previaDistribuicao = centavosEntradaPreview
     ? distribuirEntradaCaixa(centavosEntradaPreview)
+    : null;
+
+  const centavosEditEntradaPreview =
+    editMovId && editMovTipo === "entrada" ? parseValorParaCentavos(editMovValor) : null;
+  const previaEditEntrada = centavosEditEntradaPreview
+    ? distribuirEntradaCaixa(centavosEditEntradaPreview)
     : null;
 
   function registrarEntrada(e: React.FormEvent) {
@@ -472,49 +585,241 @@ export function CaixaPanel() {
         ) : (
           <>
             <ul className="divide-y text-sm">
-              {visiveis.map((m) => (
-                <li key={m.id} className="py-2.5 flex items-start justify-between gap-2">
-                  <div className="min-w-0 space-y-0.5">
-                    <div className="font-medium">
-                      {m.tipo === "entrada" ? (
-                        <span className="text-primary font-semibold">
-                          + {fmtBRL(m.valorCentavos)}
-                        </span>
-                      ) : m.tipo === "retirada" ? (
-                        <span className="text-destructive font-semibold">
-                          - {fmtBRL(m.valorCentavos)}
-                        </span>
-                      ) : (
-                        <span className="text-foreground font-semibold">Ajuste</span>
-                      )}{" "}
-                      · {m.descricao}
+              {visiveis.map((m) => {
+                const editando = editMovId === m.id;
+                if (editando) {
+                  return (
+                    <li key={m.id} className="py-3">
+                      <form
+                        onSubmit={(e) => salvarEdicaoMovimentacao(e, m)}
+                        className="bg-muted/40 border rounded-lg p-3 space-y-3"
+                      >
+                        <div className="text-xs font-semibold text-primary">
+                          Editando{" "}
+                          {editMovTipo === "entrada"
+                            ? "entrada"
+                            : editMovTipo === "retirada"
+                              ? "retirada"
+                              : "ajuste"}
+                        </div>
+
+                        {editMovTipo === "entrada" && (
+                          <>
+                            <div className="grid sm:grid-cols-2 gap-2.5">
+                              <label className="block text-xs">
+                                Valor (R$) *
+                                <input
+                                  required
+                                  inputMode="decimal"
+                                  className={`${inputCls} mt-1 text-sm`}
+                                  value={editMovValor}
+                                  onChange={(e) => {
+                                    setEditMovValor(e.target.value);
+                                    setEditMovErro(null);
+                                  }}
+                                />
+                              </label>
+                              <label className="block text-xs">
+                                Descrição
+                                <input
+                                  className={`${inputCls} mt-1 text-sm`}
+                                  value={editMovDesc}
+                                  onChange={(e) => setEditMovDesc(e.target.value)}
+                                />
+                              </label>
+                            </div>
+                            {previaEditEntrada && (
+                              <div className="text-[11px] text-muted-foreground">
+                                Nova divisão: Escotistas{" "}
+                                <strong className="text-foreground">
+                                  {fmtBRL(previaEditEntrada.escotistasCentavos)}
+                                </strong>{" "}
+                                · Tropa{" "}
+                                <strong className="text-foreground">
+                                  {fmtBRL(previaEditEntrada.tropaCentavos)}
+                                </strong>{" "}
+                                · Patrulhas{" "}
+                                <strong className="text-foreground">
+                                  {fmtBRL(previaEditEntrada.patrulhasCentavos)}
+                                </strong>
+                              </div>
+                            )}
+                          </>
+                        )}
+
+                        {editMovTipo === "retirada" && (
+                          <>
+                            <div className="grid sm:grid-cols-2 gap-2.5">
+                              <label className="block text-xs">
+                                Caixa
+                                <select
+                                  className={`${inputCls} mt-1 text-sm`}
+                                  value={editMovDestino}
+                                  onChange={(e) => {
+                                    setEditMovDestino(e.target.value as CaixaDestino);
+                                    setEditMovErro(null);
+                                  }}
+                                >
+                                  <option value="escotistas">Escotistas</option>
+                                  <option value="tropa">Tropa</option>
+                                  <option value="patrulhas">Patrulhas</option>
+                                </select>
+                              </label>
+                              <label className="block text-xs">
+                                Valor (R$) *
+                                <input
+                                  required
+                                  inputMode="decimal"
+                                  className={`${inputCls} mt-1 text-sm`}
+                                  value={editMovValor}
+                                  onChange={(e) => {
+                                    setEditMovValor(e.target.value);
+                                    setEditMovErro(null);
+                                  }}
+                                />
+                              </label>
+                            </div>
+                            <label className="block text-xs">
+                              Descrição
+                              <input
+                                className={`${inputCls} mt-1 text-sm`}
+                                value={editMovDesc}
+                                onChange={(e) => setEditMovDesc(e.target.value)}
+                              />
+                            </label>
+                          </>
+                        )}
+
+                        {editMovTipo === "ajuste" && (
+                          <>
+                            <div className="grid sm:grid-cols-3 gap-2.5">
+                              <label className="block text-xs">
+                                Ajuste Escotistas (R$)
+                                <input
+                                  required
+                                  inputMode="decimal"
+                                  className={`${inputCls} mt-1 text-sm`}
+                                  value={editMovEsc}
+                                  onChange={(e) => {
+                                    setEditMovEsc(e.target.value);
+                                    setEditMovErro(null);
+                                  }}
+                                />
+                              </label>
+                              <label className="block text-xs">
+                                Ajuste Tropa (R$)
+                                <input
+                                  required
+                                  inputMode="decimal"
+                                  className={`${inputCls} mt-1 text-sm`}
+                                  value={editMovTro}
+                                  onChange={(e) => {
+                                    setEditMovTro(e.target.value);
+                                    setEditMovErro(null);
+                                  }}
+                                />
+                              </label>
+                              <label className="block text-xs">
+                                Ajuste Patrulhas (R$)
+                                <input
+                                  required
+                                  inputMode="decimal"
+                                  className={`${inputCls} mt-1 text-sm`}
+                                  value={editMovPat}
+                                  onChange={(e) => {
+                                    setEditMovPat(e.target.value);
+                                    setEditMovErro(null);
+                                  }}
+                                />
+                              </label>
+                            </div>
+                            <label className="block text-xs">
+                              Descrição
+                              <input
+                                className={`${inputCls} mt-1 text-sm`}
+                                value={editMovDesc}
+                                onChange={(e) => setEditMovDesc(e.target.value)}
+                              />
+                            </label>
+                          </>
+                        )}
+
+                        {editMovErro && <p className="text-xs text-destructive">{editMovErro}</p>}
+
+                        <div className="flex gap-2">
+                          <Button type="submit" size="sm">
+                            <Save className="w-3.5 h-3.5" /> Salvar
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            onClick={cancelarEdicaoMovimentacao}
+                          >
+                            <X className="w-3.5 h-3.5" /> Cancelar
+                          </Button>
+                        </div>
+                      </form>
+                    </li>
+                  );
+                }
+
+                return (
+                  <li key={m.id} className="py-2.5 flex items-start justify-between gap-2">
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="font-medium">
+                        {m.tipo === "entrada" ? (
+                          <span className="text-primary font-semibold">
+                            + {fmtBRL(m.valorCentavos)}
+                          </span>
+                        ) : m.tipo === "retirada" ? (
+                          <span className="text-destructive font-semibold">
+                            - {fmtBRL(m.valorCentavos)}
+                          </span>
+                        ) : (
+                          <span className="text-foreground font-semibold">Ajuste</span>
+                        )}{" "}
+                        · {m.descricao}
+                      </div>
+                      <div className="text-xs text-muted-foreground">
+                        {m.tipo === "entrada"
+                          ? `Escotistas ${fmtBRL(m.escotistasCentavos)} · Tropa ${fmtBRL(m.tropaCentavos)} · Patrulhas ${fmtBRL(m.patrulhasCentavos)}`
+                          : m.tipo === "retirada"
+                            ? `Retirado de: ${m.destino ? ROTULO_CAIXA[m.destino] : ""}`
+                            : `Escotistas ${fmtBRLDelta(m.escotistasCentavos)} · Tropa ${fmtBRLDelta(m.tropaCentavos)} · Patrulhas ${fmtBRLDelta(m.patrulhasCentavos)}`}
+                        {" · "}
+                        {fmtData(m.created_at)}
+                      </div>
                     </div>
-                    <div className="text-xs text-muted-foreground">
-                      {m.tipo === "entrada"
-                        ? `Escotistas ${fmtBRL(m.escotistasCentavos)} · Tropa ${fmtBRL(m.tropaCentavos)} · Patrulhas ${fmtBRL(m.patrulhasCentavos)}`
-                        : m.tipo === "retirada"
-                          ? `Retirado de: ${m.destino ? ROTULO_CAIXA[m.destino] : ""}`
-                          : `Escotistas ${fmtBRLDelta(m.escotistasCentavos)} · Tropa ${fmtBRLDelta(m.tropaCentavos)} · Patrulhas ${fmtBRLDelta(m.patrulhasCentavos)}`}
-                      {" · "}
-                      {fmtData(m.created_at)}
+                    <div className="flex items-center shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => iniciarEdicaoMovimentacao(m)}
+                        className="p-1.5 text-muted-foreground hover:text-primary"
+                        aria-label="Editar movimentação"
+                        title="Editar"
+                      >
+                        <Pencil className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (
+                            confirm("Remover esta movimentação do histórico e recalcular os saldos?")
+                          ) {
+                            deleteMovimentacaoCaixa(m.id);
+                          }
+                        }}
+                        className="p-1.5 text-muted-foreground hover:text-destructive"
+                        aria-label="Remover movimentação"
+                        title="Remover"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
                     </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (
-                        confirm("Remover esta movimentação do histórico e recalcular os saldos?")
-                      ) {
-                        deleteMovimentacaoCaixa(m.id);
-                      }
-                    }}
-                    className="p-1.5 text-muted-foreground hover:text-destructive shrink-0"
-                    aria-label="Remover movimentação"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
-                </li>
-              ))}
+                  </li>
+                );
+              })}
             </ul>
             {totalPaginas > 1 && (
               <div className="flex items-center justify-between text-xs text-muted-foreground pt-1">

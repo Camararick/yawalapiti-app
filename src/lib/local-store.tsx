@@ -222,6 +222,19 @@ interface LocalStoreContextValue {
     saldos: { escotistasCentavos: number; tropaCentavos: number; patrulhasCentavos: number },
     descricao?: string,
   ) => void;
+  updateMovimentacaoCaixa: (
+    id: string,
+    payload:
+      | { tipo: "entrada"; valorCentavos: number; descricao: string }
+      | { tipo: "retirada"; destino: CaixaDestino; valorCentavos: number; descricao: string }
+      | {
+          tipo: "ajuste";
+          escotistasCentavos: number;
+          tropaCentavos: number;
+          patrulhasCentavos: number;
+          descricao: string;
+        },
+  ) => void;
   deleteMovimentacaoCaixa: (id: string) => void;
   // Assinaturas
   setAssinatura: (quem: "chefe" | "diretor", dataUrl: string) => void;
@@ -786,6 +799,72 @@ export function LocalStoreProvider({ children }: { children: ReactNode }) {
     [mutateData],
   );
 
+  const updateMovimentacaoCaixa = useCallback(
+    (
+      id: string,
+      payload:
+        | { tipo: "entrada"; valorCentavos: number; descricao: string }
+        | { tipo: "retirada"; destino: CaixaDestino; valorCentavos: number; descricao: string }
+        | {
+            tipo: "ajuste";
+            escotistasCentavos: number;
+            tropaCentavos: number;
+            patrulhasCentavos: number;
+            descricao: string;
+          },
+    ) => {
+      mutateData((prev) => ({
+        ...prev,
+        caixaMovimentacoes: prev.caixaMovimentacoes.map((m) => {
+          if (m.id !== id) return m;
+          if (payload.tipo === "entrada") {
+            const base = Math.floor(payload.valorCentavos);
+            if (base <= 0) return m;
+            const dist = distribuirEntradaCaixa(base);
+            return {
+              ...m,
+              tipo: "entrada",
+              valorCentavos: base,
+              escotistasCentavos: dist.escotistasCentavos,
+              tropaCentavos: dist.tropaCentavos,
+              patrulhasCentavos: dist.patrulhasCentavos,
+              destino: undefined,
+              descricao: payload.descricao.trim() || "Entrada em caixa",
+            };
+          }
+          if (payload.tipo === "retirada") {
+            const base = Math.floor(payload.valorCentavos);
+            if (base <= 0) return m;
+            return {
+              ...m,
+              tipo: "retirada",
+              valorCentavos: base,
+              escotistasCentavos: payload.destino === "escotistas" ? -base : 0,
+              tropaCentavos: payload.destino === "tropa" ? -base : 0,
+              patrulhasCentavos: payload.destino === "patrulhas" ? -base : 0,
+              destino: payload.destino,
+              descricao: payload.descricao.trim() || "Retirada de caixa",
+            };
+          }
+          const esc = Math.trunc(payload.escotistasCentavos);
+          const tro = Math.trunc(payload.tropaCentavos);
+          const pat = Math.trunc(payload.patrulhasCentavos);
+          return {
+            ...m,
+            tipo: "ajuste",
+            valorCentavos: Math.abs(esc + tro + pat),
+            escotistasCentavos: esc,
+            tropaCentavos: tro,
+            patrulhasCentavos: pat,
+            destino: undefined,
+            descricao: payload.descricao.trim() || "Ajuste manual de saldos",
+          };
+        }),
+      }));
+    },
+    [mutateData],
+  );
+
   const deleteMovimentacaoCaixa = useCallback(
     (id: string) => {
       mutateData((prev) => ({
@@ -844,6 +923,7 @@ export function LocalStoreProvider({ children }: { children: ReactNode }) {
         addEntradaCaixa,
         addRetiradaCaixa,
         setSaldosCaixa,
+        updateMovimentacaoCaixa,
         deleteMovimentacaoCaixa,
         setAssinatura,
         exportBackup,
