@@ -355,33 +355,115 @@ export function LocalStoreProvider({ children }: { children: ReactNode }) {
     [agendarAutoSync],
   );
 
-  // Ao reconectar à internet ou voltar ao app, envia pendências automaticamente
+  // Sincronização automática bidirecional:
+  // - Se o Drive estiver mais atual que o local, baixa automaticamente.
+  // - Se o local tiver pendências mais recentes (ou o Drive ainda não existir), envia automaticamente.
+  const lastAutoCheckRef = useRef(0);
+
+  const executarSyncAutomatica = useCallback(async (force = false) => {
+    const cfg = syncConfigRef.current;
+    if (!cfg.autoSync || !isSyncConfigured(cfg)) return;
+    if (typeof navigator !== "undefined" && !navigator.onLine) return;
+    if (syncingRef.current) return;
+
+    const agora = Date.now();
+    if (!force && agora - lastAutoCheckRef.current < 10_000) return;
+    lastAutoCheckRef.current = agora;
+
+    syncingRef.current = true;
+    setSyncStatus("syncing");
+    setSyncError(null);
+
+    try {
+      const url = cfg.url.trim();
+      const token = cfg.token.trim();
+      const res = await pullDataFromDrive(url, token);
+
+      const parseTs = (v?: string | null) => {
+        if (!v) return 0;
+        const ms = Date.parse(v);
+        return Number.isFinite(ms) ? ms : 0;
+      };
+
+      const localData = dataRef.current;
+      const localTs = parseTs(localData.updatedAt);
+      const remoteNormalized = res.exists && res.data ? normalizarDados(res.data) : null;
+      const remoteUpdatedAt = remoteNormalized?.updatedAt ?? res.updatedAt;
+      const remoteTs = parseTs(remoteUpdatedAt);
+
+      if (remoteNormalized && (remoteTs > localTs || (!localData.updatedAt && res.exists))) {
+        // Drive está mais atual que o local -> atualiza o local automaticamente
+        if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+        setDataState({
+          ...remoteNormalized,
+          updatedAt: remoteUpdatedAt ?? new Date().toISOString(),
+        });
+        setSyncConfig((prev) => ({
+          ...prev,
+          lastSyncAt: remoteUpdatedAt ?? new Date().toISOString(),
+          pendingSync: false,
+        }));
+        setSyncStatus("synced");
+      } else if (cfg.pendingSync || (localTs > remoteTs && localTs > 0)) {
+        // Local está mais atual (ou tem pendências) -> envia para o Drive
+        const { savedAt } = await pushDataToDrive(url, token, dataRef.current);
+        setSyncConfig((prev) => ({
+          ...prev,
+          lastSyncAt: savedAt,
+          pendingSync: false,
+        }));
+        setSyncStatus("synced");
+      } else {
+        setSyncConfig((prev) => ({
+          ...prev,
+          lastSyncAt: prev.lastSyncAt ?? remoteUpdatedAt ?? new Date().toISOString(),
+          pendingSync: false,
+        }));
+        setSyncStatus("synced");
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Erro ao sincronizar com o Google Drive.";
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        setSyncStatus(syncConfigRef.current.pendingSync ? "pending" : "idle");
+      } else {
+        setSyncStatus("error");
+        setSyncError(msg);
+      }
+    } finally {
+      syncingRef.current = false;
+    }
+  }, []);
+
+  // Dispara sincronização automática ao abrir, reconectar, voltar ao app e a cada 60s
   useEffect(() => {
-    const tentarPendentes = () => {
-      const cfg = syncConfigRef.current;
-      if (
-        cfg.pendingSync &&
-        cfg.autoSync &&
-        isSyncConfigured(cfg) &&
-        (typeof navigator === "undefined" || navigator.onLine)
-      ) {
-        void executarPush().catch(() => undefined);
+    void executarSyncAutomatica(true);
+
+    const onOnline = () => void executarSyncAutomatica(true);
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        void executarSyncAutomatica(false);
       }
     };
+    const onFocus = () => void executarSyncAutomatica(false);
 
-    tentarPendentes();
-    window.addEventListener("online", tentarPendentes);
-    const onVisibility = () => {
-      if (document.visibilityState === "visible") tentarPendentes();
-    };
+    const intervalId = setInterval(() => {
+      if (document.visibilityState === "visible") {
+        void executarSyncAutomatica(false);
+      }
+    }, 60_000);
+
+    window.addEventListener("online", onOnline);
+    window.addEventListener("focus", onFocus);
     document.addEventListener("visibilitychange", onVisibility);
 
     return () => {
-      window.removeEventListener("online", tentarPendentes);
+      clearInterval(intervalId);
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("focus", onFocus);
       document.removeEventListener("visibilitychange", onVisibility);
       if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
     };
-  }, [executarPush]);
+  }, [executarSyncAutomatica]);
 
   const updateSyncConfig = useCallback(
     (partial: Partial<Pick<DriveSyncConfig, "url" | "token" | "autoSync">>) => {

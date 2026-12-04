@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { Capacitor } from "@capacitor/core";
 import {
   Award,
@@ -80,7 +80,7 @@ function SyncStatusButton({ onClick }: { onClick: () => void }) {
 }
 
 function AppContent() {
-  const { syncConfig, updateSyncConfig, syncPullNow } = useLocalStore();
+  const { syncConfig, updateSyncConfig } = useLocalStore();
   const [aba, setAba] = useState<Aba>("calendario");
   const [backupOpen, setBackupOpen] = useState(false);
   const [webUnlocked, setWebUnlocked] = useState(() => {
@@ -91,15 +91,6 @@ function AppContent() {
       return false;
     }
   });
-
-  // Na versão web já desbloqueada, busca dados atualizados do Drive ao abrir (se não houver pendência local)
-  useEffect(() => {
-    if (!IS_NATIVE && webUnlocked && isSyncConfigured(syncConfig) && !syncConfig.pendingSync) {
-      void syncPullNow().catch(() => undefined);
-    }
-    // Executa apenas ao abrir / desbloquear
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [webUnlocked]);
 
   function bloquearWeb() {
     try {
