@@ -4,8 +4,11 @@ import {
   ArrowUpCircle,
   ChevronLeft,
   ChevronRight,
+  Pencil,
+  Save,
   Trash2,
   Wallet,
+  X,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { fmtData } from "@/lib/data-format";
@@ -32,11 +35,20 @@ function fmtBRL(centavos: number): string {
   return FORMATADOR_BRL.format(centavos / 100);
 }
 
+function fmtBRLDelta(centavos: number): string {
+  if (centavos === 0) return fmtBRL(0);
+  return `${centavos > 0 ? "+" : "-"}${fmtBRL(Math.abs(centavos))}`;
+}
+
+function centavosParaInput(centavos: number): string {
+  return (centavos / 100).toFixed(2).replace(".", ",");
+}
+
 /**
  * Converte string digitada pelo usuário (ex.: "50", "50,50", "1.250,00", "50.5")
- * em centavos inteiros positivos, ou retorna null se inválido.
+ * em centavos inteiros. Se allowZero for true, aceita "0" / "0,00".
  */
-function parseValorParaCentavos(raw: string): number | null {
+function parseValorParaCentavos(raw: string, allowZero = false): number | null {
   const limpo = raw.trim().replace(/^R\$\s*/i, "").replace(/\s+/g, "");
   if (!limpo) return null;
 
@@ -47,12 +59,19 @@ function parseValorParaCentavos(raw: string): number | null {
   if (!/^\d+(\.\d{1,2})?$/.test(normalizado)) return null;
 
   const num = Number(normalizado);
-  if (!Number.isFinite(num) || num <= 0) return null;
+  if (!Number.isFinite(num)) return null;
+  if (allowZero ? num < 0 : num <= 0) return null;
   return Math.round(num * 100);
 }
 
 export function CaixaPanel() {
-  const { data, addEntradaCaixa, addRetiradaCaixa, deleteMovimentacaoCaixa } = useLocalStore();
+  const {
+    data,
+    addEntradaCaixa,
+    addRetiradaCaixa,
+    setSaldosCaixa,
+    deleteMovimentacaoCaixa,
+  } = useLocalStore();
 
   const [modo, setModo] = useState<"entrada" | "retirada">("entrada");
   const [valorEntrada, setValorEntrada] = useState("");
@@ -62,6 +81,14 @@ export function CaixaPanel() {
   const [descricaoRetirada, setDescricaoRetirada] = useState("");
   const [erro, setErro] = useState<string | null>(null);
   const [pagina, setPagina] = useState(1);
+
+  // Edição personalizada dos saldos dos 3 caixas
+  const [editandoSaldos, setEditandoSaldos] = useState(false);
+  const [editEscotistas, setEditEscotistas] = useState("");
+  const [editTropa, setEditTropa] = useState("");
+  const [editPatrulhas, setEditPatrulhas] = useState("");
+  const [editMotivo, setEditMotivo] = useState("");
+  const [editErro, setEditErro] = useState<string | null>(null);
 
   const saldos = useMemo(() => {
     let escotistas = 0;
@@ -79,6 +106,32 @@ export function CaixaPanel() {
       total: escotistas + tropa + patrulhas,
     };
   }, [data.caixaMovimentacoes]);
+
+  function abrirEdicaoSaldos() {
+    setEditEscotistas(centavosParaInput(saldos.escotistas));
+    setEditTropa(centavosParaInput(saldos.tropa));
+    setEditPatrulhas(centavosParaInput(saldos.patrulhas));
+    setEditMotivo("");
+    setEditErro(null);
+    setEditandoSaldos(true);
+  }
+
+  function salvarSaldosEditados(e: React.FormEvent) {
+    e.preventDefault();
+    setEditErro(null);
+    const esc = parseValorParaCentavos(editEscotistas, true);
+    const tro = parseValorParaCentavos(editTropa, true);
+    const pat = parseValorParaCentavos(editPatrulhas, true);
+    if (esc === null || tro === null || pat === null) {
+      return setEditErro("Informe valores válidos (zero ou maiores, ex.: 150,00).");
+    }
+    setSaldosCaixa(
+      { escotistasCentavos: esc, tropaCentavos: tro, patrulhasCentavos: pat },
+      editMotivo,
+    );
+    setEditandoSaldos(false);
+    setPagina(1);
+  }
 
   const centavosEntradaPreview = parseValorParaCentavos(valorEntrada);
   const previaDistribuicao = centavosEntradaPreview
@@ -127,14 +180,107 @@ export function CaixaPanel() {
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="font-serif text-2xl text-primary flex items-center gap-2">
-          <Wallet className="w-6 h-6" /> Caixa da Seção
-        </h1>
-        <p className="text-xs text-muted-foreground">
-          Divisão automática: Escotistas (30%), Tropa (40%) e Patrulhas (30%)
-        </p>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 className="font-serif text-2xl text-primary flex items-center gap-2">
+            <Wallet className="w-6 h-6" /> Caixa da Seção
+          </h1>
+          <p className="text-xs text-muted-foreground">
+            Divisão automática: Escotistas (30%), Tropa (40%) e Patrulhas (30%)
+          </p>
+        </div>
+        <Button
+          size="sm"
+          variant={editandoSaldos ? "default" : "outline"}
+          onClick={() => (editandoSaldos ? setEditandoSaldos(false) : abrirEdicaoSaldos())}
+        >
+          {editandoSaldos ? (
+            <>
+              <X className="w-4 h-4" /> Fechar
+            </>
+          ) : (
+            <>
+              <Pencil className="w-4 h-4" /> Editar saldos
+            </>
+          )}
+        </Button>
       </div>
+
+      {/* Formulário de edição personalizada dos 3 caixas */}
+      {editandoSaldos && (
+        <form onSubmit={salvarSaldosEditados} className="bg-card border rounded-lg p-4 space-y-3">
+          <div>
+            <h2 className="font-serif text-lg text-primary">Editar valores dos caixas</h2>
+            <p className="text-xs text-muted-foreground">
+              Defina manualmente o saldo atual de cada caixa (útil para saldo inicial ou ajustes).
+            </p>
+          </div>
+          <div className="grid sm:grid-cols-3 gap-3">
+            <label className="block text-sm">
+              Escotistas (R$)
+              <input
+                required
+                inputMode="decimal"
+                className={`${inputCls} mt-1`}
+                value={editEscotistas}
+                onChange={(e) => {
+                  setEditEscotistas(e.target.value);
+                  setEditErro(null);
+                }}
+              />
+            </label>
+            <label className="block text-sm">
+              Tropa (R$)
+              <input
+                required
+                inputMode="decimal"
+                className={`${inputCls} mt-1`}
+                value={editTropa}
+                onChange={(e) => {
+                  setEditTropa(e.target.value);
+                  setEditErro(null);
+                }}
+              />
+            </label>
+            <label className="block text-sm">
+              Patrulhas (R$)
+              <input
+                required
+                inputMode="decimal"
+                className={`${inputCls} mt-1`}
+                value={editPatrulhas}
+                onChange={(e) => {
+                  setEditPatrulhas(e.target.value);
+                  setEditErro(null);
+                }}
+              />
+            </label>
+          </div>
+          <label className="block text-sm">
+            Motivo / descrição (opcional)
+            <input
+              className={`${inputCls} mt-1`}
+              placeholder="Ex.: Saldo inicial, conferência de caixa..."
+              value={editMotivo}
+              onChange={(e) => setEditMotivo(e.target.value)}
+            />
+          </label>
+          {editErro && <p className="text-sm text-destructive">{editErro}</p>}
+          <div className="flex flex-wrap gap-2">
+            <Button type="submit" size="sm">
+              <Save className="w-4 h-4" /> Salvar saldos
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => setEditandoSaldos(false)}
+            >
+              Cancelar
+            </Button>
+          </div>
+        </form>
+      )}
 
       {/* Resumo dos saldos */}
       <section className="space-y-3">
@@ -334,17 +480,21 @@ export function CaixaPanel() {
                         <span className="text-primary font-semibold">
                           + {fmtBRL(m.valorCentavos)}
                         </span>
-                      ) : (
+                      ) : m.tipo === "retirada" ? (
                         <span className="text-destructive font-semibold">
                           - {fmtBRL(m.valorCentavos)}
                         </span>
+                      ) : (
+                        <span className="text-foreground font-semibold">Ajuste</span>
                       )}{" "}
                       · {m.descricao}
                     </div>
                     <div className="text-xs text-muted-foreground">
                       {m.tipo === "entrada"
                         ? `Escotistas ${fmtBRL(m.escotistasCentavos)} · Tropa ${fmtBRL(m.tropaCentavos)} · Patrulhas ${fmtBRL(m.patrulhasCentavos)}`
-                        : `Retirado de: ${m.destino ? ROTULO_CAIXA[m.destino] : ""}`}
+                        : m.tipo === "retirada"
+                          ? `Retirado de: ${m.destino ? ROTULO_CAIXA[m.destino] : ""}`
+                          : `Escotistas ${fmtBRLDelta(m.escotistasCentavos)} · Tropa ${fmtBRLDelta(m.tropaCentavos)} · Patrulhas ${fmtBRLDelta(m.patrulhasCentavos)}`}
                       {" · "}
                       {fmtData(m.created_at)}
                     </div>
@@ -352,7 +502,9 @@ export function CaixaPanel() {
                   <button
                     type="button"
                     onClick={() => {
-                      if (confirm("Remover esta movimentação do histórico e recalcular os saldos?")) {
+                      if (
+                        confirm("Remover esta movimentação do histórico e recalcular os saldos?")
+                      ) {
                         deleteMovimentacaoCaixa(m.id);
                       }
                     }}

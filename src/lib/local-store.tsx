@@ -74,7 +74,7 @@ export type CaixaDestino = "escotistas" | "tropa" | "patrulhas";
 
 export interface MovimentacaoCaixaItem {
   id: string;
-  tipo: "entrada" | "retirada";
+  tipo: "entrada" | "retirada" | "ajuste";
   valorCentavos: number;
   escotistasCentavos: number;
   tropaCentavos: number;
@@ -218,6 +218,10 @@ interface LocalStoreContextValue {
   // Caixa da seção
   addEntradaCaixa: (valorCentavos: number, descricao: string) => void;
   addRetiradaCaixa: (destino: CaixaDestino, valorCentavos: number, descricao: string) => void;
+  setSaldosCaixa: (
+    saldos: { escotistasCentavos: number; tropaCentavos: number; patrulhasCentavos: number },
+    descricao?: string,
+  ) => void;
   deleteMovimentacaoCaixa: (id: string) => void;
   // Assinaturas
   setAssinatura: (quem: "chefe" | "diretor", dataUrl: string) => void;
@@ -744,6 +748,44 @@ export function LocalStoreProvider({ children }: { children: ReactNode }) {
     [mutateData],
   );
 
+  const setSaldosCaixa = useCallback(
+    (
+      novos: { escotistasCentavos: number; tropaCentavos: number; patrulhasCentavos: number },
+      descricao?: string,
+    ) => {
+      mutateData((prev) => {
+        let atualEsc = 0;
+        let atualTropa = 0;
+        let atualPat = 0;
+        for (const m of prev.caixaMovimentacoes) {
+          atualEsc += m.escotistasCentavos;
+          atualTropa += m.tropaCentavos;
+          atualPat += m.patrulhasCentavos;
+        }
+        const deltaEsc = Math.max(0, Math.floor(novos.escotistasCentavos)) - atualEsc;
+        const deltaTropa = Math.max(0, Math.floor(novos.tropaCentavos)) - atualTropa;
+        const deltaPat = Math.max(0, Math.floor(novos.patrulhasCentavos)) - atualPat;
+        if (deltaEsc === 0 && deltaTropa === 0 && deltaPat === 0) return prev;
+
+        const mov: MovimentacaoCaixaItem = {
+          id: gerarId(),
+          tipo: "ajuste",
+          valorCentavos: Math.abs(deltaEsc + deltaTropa + deltaPat),
+          escotistasCentavos: deltaEsc,
+          tropaCentavos: deltaTropa,
+          patrulhasCentavos: deltaPat,
+          descricao: descricao?.trim() || "Ajuste manual de saldos",
+          created_at: new Date().toISOString(),
+        };
+        return {
+          ...prev,
+          caixaMovimentacoes: [mov, ...prev.caixaMovimentacoes],
+        };
+      });
+    },
+    [mutateData],
+  );
+
   const deleteMovimentacaoCaixa = useCallback(
     (id: string) => {
       mutateData((prev) => ({
@@ -801,6 +843,7 @@ export function LocalStoreProvider({ children }: { children: ReactNode }) {
         resetPontuacoes,
         addEntradaCaixa,
         addRetiradaCaixa,
+        setSaldosCaixa,
         deleteMovimentacaoCaixa,
         setAssinatura,
         exportBackup,
