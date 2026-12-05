@@ -8,14 +8,24 @@ import {
   type ReactNode,
 } from "react";
 import {
+  downloadDriveBackup,
   isSyncConfigured,
+  listDriveBackups,
   loadSyncConfig,
   pullDataFromDrive,
   pushDataToDrive,
   saveSyncConfig,
+  type DriveBackupInfo,
   type DriveSyncConfig,
   type SyncStatus,
 } from "@/lib/drive-sync";
+import {
+  deleteLocalBackup,
+  loadLocalBackups,
+  saveLocalBackupSnapshot,
+  type LocalBackupEntry,
+} from "@/lib/local-backups";
+import { decidirAcaoSync, temDadosLocais, validarPushManual } from "@/lib/sync-guard";
 
 export interface PatrulhaItem {
   id: string;
@@ -296,7 +306,10 @@ interface LocalStoreContextValue {
   deleteMovimentacaoCaixa: (id: string) => void;
   // Assinaturas
   setAssinatura: (quem: "chefe" | "diretor", dataUrl: string) => void;
-  // Backup manual
+  // Backup local e manual
+  localBackups: LocalBackupEntry[];
+  restoreLocalBackup: (backupId: string) => void;
+  removeLocalBackup: (backupId: string) => void;
   exportBackup: () => string;
   importBackup: (json: string) => void;
   // Sincronização Google Drive (Apps Script)
@@ -304,14 +317,21 @@ interface LocalStoreContextValue {
   syncStatus: SyncStatus;
   syncError: string | null;
   updateSyncConfig: (partial: Partial<Pick<DriveSyncConfig, "url" | "token" | "autoSync">>) => void;
-  syncPushNow: (override?: { url?: string; token?: string }) => Promise<void>;
+  syncNow: (override?: { url?: string; token?: string }) => Promise<{ action: string; message: string }>;
+  syncPushNow: (override?: { url?: string; token?: string; force?: boolean }) => Promise<void>;
   syncPullNow: (override?: { url?: string; token?: string }) => Promise<boolean>;
+  listRemoteBackups: (override?: { url?: string; token?: string }) => Promise<DriveBackupInfo[]>;
+  restoreRemoteBackup: (
+    backupId: string,
+    override?: { url?: string; token?: string },
+  ) => Promise<void>;
 }
 
 const LocalStoreContext = createContext<LocalStoreContextValue | null>(null);
 
 export function LocalStoreProvider({ children }: { children: ReactNode }) {
   const [data, setDataState] = useState<LocalStoreData>(() => carregarDoStorage());
+  const [localBackups, setLocalBackups] = useState<LocalBackupEntry[]>(() => loadLocalBackups());
   const [syncConfig, setSyncConfig] = useState<DriveSyncConfig>(() => loadSyncConfig());
   const [syncStatus, setSyncStatus] = useState<SyncStatus>(() => {
     const cfg = loadSyncConfig();
@@ -327,6 +347,11 @@ export function LocalStoreProvider({ children }: { children: ReactNode }) {
   const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const syncingRef = useRef(false);
 
+  const criarBackupLocal = useCallback((alvo: LocalStoreData, motivo: string) => {
+    const atualizados = saveLocalBackupSnapshot(alvo, motivo);
+    setLocalBackups(atualizados);
+  }, []);
+
   // Persiste dados localmente sempre que mudam
   useEffect(() => {
     try {
@@ -341,8 +366,148 @@ export function LocalStoreProvider({ children }: { children: ReactNode }) {
     saveSyncConfig(syncConfig);
   }, [syncConfig]);
 
+  const executarSyncCompleta = useCallback(
+    async (opts: {
+      forceCheck?: boolean;
+      autoOnly?: boolean;
+      override?: { url?: string; token?: string };
+    }): Promise<{ action: string; message: string }> => {
+      const cfg = syncConfigRef.current;
+      const url = (opts.override?.url ?? cfg.url).trim();
+      const token = (opts.override?.token ?? cfg.token).trim();
+
+      if (opts.autoOnly && (!cfg.autoSync || !url.startsWith("https://") || !token)) {
+        return { action: "noop", message: "" };
+      }
+      if (!url.startsWith("https://") || !token) {
+        throw new Error("Configure a URL do Apps Script (https://...) e o Token secreto.");
+      }
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        if (opts.autoOnly) return { action: "noop", message: "" };
+        throw new Error("Sem conexão com a internet no momento.");
+      }
+      if (syncingRef.current) {
+        return { action: "noop", message: "Sincronização já está em andamento." };
+      }
+
+      const agora = Date.now();
+      if (opts.autoOnly && !opts.forceCheck && agora - lastAutoCheckRef.current < 10_000) {
+        return { action: "noop", message: "" };
+      }
+      lastAutoCheckRef.current = agora;
+
+      syncingRef.current = true;
+      setSyncStatus("syncing");
+      setSyncError(null);
+
+      try {
+        const res = await pullDataFromDrive(url, token);
+        const remoteNormalized = res.exists && res.data ? normalizarDados(res.data) : null;
+        const remoteUpdatedAt = remoteNormalized?.updatedAt ?? res.updatedAt ?? null;
+        const sameUrl = !opts.override?.url || opts.override.url.trim() === cfg.url.trim();
+        const effectiveInitialized = sameUrl ? cfg.deviceInitialized : false;
+
+        const decision = decidirAcaoSync({
+          deviceInitialized: effectiveInitialized,
+          localData: dataRef.current,
+          remoteExists: res.exists,
+          remoteData: remoteNormalized,
+          remoteUpdatedAt,
+          pendingSync: cfg.pendingSync,
+        });
+
+        if (decision.action === "pull" && remoteNormalized) {
+          if (temDadosLocais(dataRef.current)) {
+            criarBackupLocal(dataRef.current, "Antes de sincronizar do Drive");
+          }
+          if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+          const agoraIso = new Date().toISOString();
+          const finalUpdatedAt = remoteUpdatedAt ?? agoraIso;
+          setDataState({
+            ...remoteNormalized,
+            updatedAt: finalUpdatedAt,
+          });
+          setSyncConfig((prev) => ({
+            ...prev,
+            deviceInitialized: true,
+            lastSyncAt: agoraIso,
+            lastRemoteUpdatedAt: finalUpdatedAt,
+            pendingSync: false,
+          }));
+          setSyncStatus("synced");
+          return {
+            action: "pull",
+            message: "Dados baixados do Google Drive com sucesso!",
+          };
+        }
+
+        if (decision.action === "push") {
+          const { savedAt } = await pushDataToDrive(url, token, dataRef.current);
+          setSyncConfig((prev) => ({
+            ...prev,
+            deviceInitialized: true,
+            lastSyncAt: savedAt,
+            lastRemoteUpdatedAt: dataRef.current.updatedAt ?? savedAt,
+            pendingSync: false,
+          }));
+          setSyncStatus("synced");
+          return {
+            action: "push",
+            message: "Dados enviados para o Google Drive com sucesso!",
+          };
+        }
+
+        if (decision.action === "conflict_first_access") {
+          const msg =
+            "Primeiro acesso: já existem dados no Google Drive e também neste aparelho. Abra a nuvem e escolha 'Baixar do Drive' (recomendado) ou 'Forçar envio'.";
+          setSyncStatus("error");
+          setSyncError(msg);
+          return { action: "conflict_first_access", message: msg };
+        }
+
+        if (decision.action === "keep_local_remote_empty") {
+          const msg =
+            "Aviso de segurança: o arquivo no Google Drive está vazio, mas este aparelho possui dados. Seus dados locais foram mantidos; use 'Forçar envio' somente se desejar restaurar o Drive com este aparelho.";
+          setSyncStatus("error");
+          setSyncError(msg);
+          return { action: "keep_local_remote_empty", message: msg };
+        }
+
+        // noop
+        const fallbackAt = remoteUpdatedAt ?? new Date().toISOString();
+        setSyncConfig((prev) => ({
+          ...prev,
+          deviceInitialized: true,
+          lastSyncAt: prev.lastSyncAt ?? fallbackAt,
+          lastRemoteUpdatedAt: remoteUpdatedAt ?? prev.lastRemoteUpdatedAt,
+          pendingSync: false,
+        }));
+        setSyncStatus("synced");
+        return {
+          action: "noop",
+          message: "Tudo já está sincronizado com o Google Drive.",
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Erro ao sincronizar com o Google Drive.";
+        if (typeof navigator !== "undefined" && !navigator.onLine) {
+          setSyncStatus(syncConfigRef.current.pendingSync ? "pending" : "idle");
+        } else {
+          setSyncStatus("error");
+          setSyncError(msg);
+        }
+        if (!opts.autoOnly) throw err;
+        return { action: "error", message: msg };
+      } finally {
+        syncingRef.current = false;
+      }
+    },
+    [criarBackupLocal],
+  );
+
+  const lastAutoCheckRef = useRef(0);
+
   const executarPush = useCallback(
-    async (override?: { url?: string; token?: string }) => {
+    async (override?: { url?: string; token?: string; force?: boolean }) => {
       const cfg = syncConfigRef.current;
       const url = (override?.url ?? cfg.url).trim();
       const token = (override?.token ?? cfg.token).trim();
@@ -356,15 +521,44 @@ export function LocalStoreProvider({ children }: { children: ReactNode }) {
       setSyncStatus("syncing");
       setSyncError(null);
 
+      let bloqueadoPorValidacao = false;
       try {
-        const { savedAt } = await pushDataToDrive(url, token, dataRef.current);
+        // Sempre consulta o Google Drive antes de sobrescrever
+        const res = await pullDataFromDrive(url, token);
+        const remoteData = res.exists && res.data ? normalizarDados(res.data) : null;
+        const sameUrl = !override?.url || override.url.trim() === cfg.url.trim();
+        const effectiveInitialized = sameUrl ? cfg.deviceInitialized : false;
+
+        const check = validarPushManual({
+          deviceInitialized: effectiveInitialized,
+          localData: dataRef.current,
+          remoteExists: res.exists,
+          remoteData,
+          remoteUpdatedAt: res.updatedAt,
+          force: override?.force,
+        });
+
+        if (!check.allowed) {
+          bloqueadoPorValidacao = true;
+          setSyncConfig((prev) => ({ ...prev, pendingSync: false }));
+          setSyncStatus("error");
+          setSyncError(check.message);
+          throw new Error(check.message);
+        }
+
+        const { savedAt } = await pushDataToDrive(url, token, dataRef.current, {
+          force: override?.force,
+        });
         setSyncConfig((prev) => ({
           ...prev,
+          deviceInitialized: true,
           lastSyncAt: savedAt,
+          lastRemoteUpdatedAt: dataRef.current.updatedAt ?? savedAt,
           pendingSync: false,
         }));
         setSyncStatus("synced");
       } catch (err) {
+        if (bloqueadoPorValidacao) throw err;
         const msg = err instanceof Error ? err.message : "Erro ao sincronizar com o Google Drive.";
         setSyncConfig((prev) => ({ ...prev, pendingSync: true }));
         if (typeof navigator !== "undefined" && !navigator.onLine) {
@@ -397,9 +591,14 @@ export function LocalStoreProvider({ children }: { children: ReactNode }) {
 
     setSyncStatus("pending");
     debounceTimerRef.current = setTimeout(() => {
-      void executarPush().catch(() => undefined);
+      if (!syncConfigRef.current.deviceInitialized) {
+        // Primeiro acesso: nunca faz push direto sem antes conferir o Drive
+        void executarSyncCompleta({ forceCheck: true, autoOnly: true }).catch(() => undefined);
+      } else {
+        void executarPush().catch(() => undefined);
+      }
     }, 2000);
-  }, [executarPush]);
+  }, [executarPush, executarSyncCompleta]);
 
   // Wrapper de setData para alterações locais do usuário (atualiza updatedAt e agenda auto-sync)
   const mutateData = useCallback(
@@ -413,100 +612,21 @@ export function LocalStoreProvider({ children }: { children: ReactNode }) {
     [agendarAutoSync],
   );
 
-  // Sincronização automática bidirecional:
-  // - Se o Drive estiver mais atual que o local, baixa automaticamente.
-  // - Se o local tiver pendências mais recentes (ou o Drive ainda não existir), envia automaticamente.
-  const lastAutoCheckRef = useRef(0);
-
-  const executarSyncAutomatica = useCallback(async (force = false) => {
-    const cfg = syncConfigRef.current;
-    if (!cfg.autoSync || !isSyncConfigured(cfg)) return;
-    if (typeof navigator !== "undefined" && !navigator.onLine) return;
-    if (syncingRef.current) return;
-
-    const agora = Date.now();
-    if (!force && agora - lastAutoCheckRef.current < 10_000) return;
-    lastAutoCheckRef.current = agora;
-
-    syncingRef.current = true;
-    setSyncStatus("syncing");
-    setSyncError(null);
-
-    try {
-      const url = cfg.url.trim();
-      const token = cfg.token.trim();
-      const res = await pullDataFromDrive(url, token);
-
-      const parseTs = (v?: string | null) => {
-        if (!v) return 0;
-        const ms = Date.parse(v);
-        return Number.isFinite(ms) ? ms : 0;
-      };
-
-      const localData = dataRef.current;
-      const localTs = parseTs(localData.updatedAt);
-      const remoteNormalized = res.exists && res.data ? normalizarDados(res.data) : null;
-      const remoteUpdatedAt = remoteNormalized?.updatedAt ?? res.updatedAt;
-      const remoteTs = parseTs(remoteUpdatedAt);
-
-      if (remoteNormalized && (remoteTs > localTs || (!localData.updatedAt && res.exists))) {
-        // Drive está mais atual que o local -> atualiza o local automaticamente
-        if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
-        setDataState({
-          ...remoteNormalized,
-          updatedAt: remoteUpdatedAt ?? new Date().toISOString(),
-        });
-        setSyncConfig((prev) => ({
-          ...prev,
-          lastSyncAt: remoteUpdatedAt ?? new Date().toISOString(),
-          pendingSync: false,
-        }));
-        setSyncStatus("synced");
-      } else if (cfg.pendingSync || (localTs > remoteTs && localTs > 0)) {
-        // Local está mais atual (ou tem pendências) -> envia para o Drive
-        const { savedAt } = await pushDataToDrive(url, token, dataRef.current);
-        setSyncConfig((prev) => ({
-          ...prev,
-          lastSyncAt: savedAt,
-          pendingSync: false,
-        }));
-        setSyncStatus("synced");
-      } else {
-        setSyncConfig((prev) => ({
-          ...prev,
-          lastSyncAt: prev.lastSyncAt ?? remoteUpdatedAt ?? new Date().toISOString(),
-          pendingSync: false,
-        }));
-        setSyncStatus("synced");
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : "Erro ao sincronizar com o Google Drive.";
-      if (typeof navigator !== "undefined" && !navigator.onLine) {
-        setSyncStatus(syncConfigRef.current.pendingSync ? "pending" : "idle");
-      } else {
-        setSyncStatus("error");
-        setSyncError(msg);
-      }
-    } finally {
-      syncingRef.current = false;
-    }
-  }, []);
-
   // Dispara sincronização automática ao abrir, reconectar, voltar ao app e a cada 60s
   useEffect(() => {
-    void executarSyncAutomatica(true);
+    void executarSyncCompleta({ forceCheck: true, autoOnly: true });
 
-    const onOnline = () => void executarSyncAutomatica(true);
+    const onOnline = () => void executarSyncCompleta({ forceCheck: true, autoOnly: true });
     const onVisibility = () => {
       if (document.visibilityState === "visible") {
-        void executarSyncAutomatica(false);
+        void executarSyncCompleta({ forceCheck: false, autoOnly: true });
       }
     };
-    const onFocus = () => void executarSyncAutomatica(false);
+    const onFocus = () => void executarSyncCompleta({ forceCheck: false, autoOnly: true });
 
     const intervalId = setInterval(() => {
       if (document.visibilityState === "visible") {
-        void executarSyncAutomatica(false);
+        void executarSyncCompleta({ forceCheck: false, autoOnly: true });
       }
     }, 60_000);
 
@@ -521,13 +641,23 @@ export function LocalStoreProvider({ children }: { children: ReactNode }) {
       document.removeEventListener("visibilitychange", onVisibility);
       if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
     };
-  }, [executarSyncAutomatica]);
+  }, [executarSyncCompleta]);
 
   const updateSyncConfig = useCallback(
     (partial: Partial<Pick<DriveSyncConfig, "url" | "token" | "autoSync">>) => {
       setSyncError(null);
       setSyncConfig((prev) => {
-        const next = { ...prev, ...partial };
+        const urlMudou =
+          partial.url !== undefined &&
+          prev.url.trim().length > 0 &&
+          partial.url.trim() !== prev.url.trim();
+        const next: DriveSyncConfig = {
+          ...prev,
+          ...partial,
+          ...(urlMudou
+            ? { deviceInitialized: false, lastSyncAt: null, lastRemoteUpdatedAt: null }
+            : {}),
+        };
         if (!isSyncConfigured(next)) {
           setSyncStatus("disabled");
         } else if (next.pendingSync) {
@@ -539,6 +669,12 @@ export function LocalStoreProvider({ children }: { children: ReactNode }) {
       });
     },
     [],
+  );
+
+  const syncNow = useCallback(
+    (override?: { url?: string; token?: string }) =>
+      executarSyncCompleta({ forceCheck: true, autoOnly: false, override }),
+    [executarSyncCompleta],
   );
 
   const syncPullNow = useCallback(
@@ -559,11 +695,29 @@ export function LocalStoreProvider({ children }: { children: ReactNode }) {
           setSyncStatus("idle");
           return false;
         }
+        const remoteNormalized = normalizarDados(res.data);
+        if (temDadosLocais(dataRef.current) && !temDadosLocais(remoteNormalized)) {
+          const msg =
+            "O arquivo encontrado no Google Drive está vazio e este aparelho possui dados. Seus dados locais foram preservados.";
+          setSyncStatus("error");
+          setSyncError(msg);
+          throw new Error(msg);
+        }
+
+        if (temDadosLocais(dataRef.current)) {
+          criarBackupLocal(dataRef.current, "Antes de baixar do Drive");
+        }
         if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
-        setDataState(normalizarDados(res.data));
+        const finalUpdatedAt = remoteNormalized.updatedAt ?? res.updatedAt ?? new Date().toISOString();
+        setDataState({
+          ...remoteNormalized,
+          updatedAt: finalUpdatedAt,
+        });
         setSyncConfig((prev) => ({
           ...prev,
-          lastSyncAt: res.updatedAt ?? new Date().toISOString(),
+          deviceInitialized: true,
+          lastSyncAt: new Date().toISOString(),
+          lastRemoteUpdatedAt: finalUpdatedAt,
           pendingSync: false,
         }));
         setSyncStatus("synced");
@@ -575,7 +729,40 @@ export function LocalStoreProvider({ children }: { children: ReactNode }) {
         throw err;
       }
     },
+    [criarBackupLocal],
+  );
+
+  const listRemoteBackups = useCallback(
+    async (override?: { url?: string; token?: string }): Promise<DriveBackupInfo[]> => {
+      const cfg = syncConfigRef.current;
+      const url = (override?.url ?? cfg.url).trim();
+      const token = (override?.token ?? cfg.token).trim();
+      if (!url.startsWith("https://") || !token) {
+        throw new Error("Configure a URL do Apps Script (https://...) e o Token secreto.");
+      }
+      return await listDriveBackups(url, token);
+    },
     [],
+  );
+
+  const restoreRemoteBackup = useCallback(
+    async (backupId: string, override?: { url?: string; token?: string }) => {
+      const cfg = syncConfigRef.current;
+      const url = (override?.url ?? cfg.url).trim();
+      const token = (override?.token ?? cfg.token).trim();
+      if (!url.startsWith("https://") || !token) {
+        throw new Error("Configure a URL do Apps Script (https://...) e o Token secreto.");
+      }
+      const res = await downloadDriveBackup(url, token, backupId);
+      const restored = normalizarDados(res.data);
+      if (temDadosLocais(dataRef.current)) {
+        criarBackupLocal(dataRef.current, "Antes de restaurar backup do Drive");
+      }
+      setSyncConfig((prev) => ({ ...prev, deviceInitialized: true }));
+      syncConfigRef.current = { ...syncConfigRef.current, deviceInitialized: true };
+      mutateData(() => restored);
+    },
+    [criarBackupLocal, mutateData],
   );
 
   const addPatrulha = useCallback(
@@ -1088,10 +1275,33 @@ export function LocalStoreProvider({ children }: { children: ReactNode }) {
   const importBackup = useCallback(
     (json: string) => {
       const parsed = JSON.parse(json);
-      mutateData(() => normalizarDados(parsed));
+      const normalizado = normalizarDados(parsed);
+      if (temDadosLocais(dataRef.current)) {
+        criarBackupLocal(dataRef.current, "Antes de importar backup");
+      }
+      mutateData(() => normalizado);
     },
-    [mutateData],
+    [criarBackupLocal, mutateData],
   );
+
+  const restoreLocalBackup = useCallback(
+    (backupId: string) => {
+      const encontrado = loadLocalBackups().find((b) => b.id === backupId);
+      if (!encontrado) {
+        throw new Error("Backup local não encontrado.");
+      }
+      if (temDadosLocais(dataRef.current)) {
+        criarBackupLocal(dataRef.current, "Antes de restaurar backup local");
+      }
+      const normalizado = normalizarDados(encontrado.data);
+      mutateData(() => normalizado);
+    },
+    [criarBackupLocal, mutateData],
+  );
+
+  const removeLocalBackup = useCallback((backupId: string) => {
+    setLocalBackups(deleteLocalBackup(backupId));
+  }, []);
 
   return (
     <LocalStoreContext.Provider
@@ -1124,14 +1334,20 @@ export function LocalStoreProvider({ children }: { children: ReactNode }) {
         updateMovimentacaoCaixa,
         deleteMovimentacaoCaixa,
         setAssinatura,
+        localBackups,
+        restoreLocalBackup,
+        removeLocalBackup,
         exportBackup,
         importBackup,
         syncConfig,
         syncStatus,
         syncError,
         updateSyncConfig,
+        syncNow,
         syncPushNow: executarPush,
         syncPullNow,
+        listRemoteBackups,
+        restoreRemoteBackup,
       }}
     >
       {children}

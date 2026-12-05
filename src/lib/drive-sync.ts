@@ -6,6 +6,15 @@ export interface DriveSyncConfig {
   autoSync: boolean;
   lastSyncAt: string | null;
   pendingSync: boolean;
+  deviceInitialized: boolean;
+  lastRemoteUpdatedAt: string | null;
+}
+
+export interface DriveBackupInfo {
+  id: string;
+  name: string;
+  updatedAt: string;
+  size?: number;
 }
 
 export type SyncStatus = "disabled" | "idle" | "syncing" | "synced" | "pending" | "error";
@@ -16,18 +25,42 @@ export function loadSyncConfig(): DriveSyncConfig {
   try {
     const raw = localStorage.getItem(SYNC_CONFIG_KEY);
     if (!raw) {
-      return { url: "", token: "", autoSync: true, lastSyncAt: null, pendingSync: false };
+      return {
+        url: "",
+        token: "",
+        autoSync: true,
+        lastSyncAt: null,
+        pendingSync: false,
+        deviceInitialized: false,
+        lastRemoteUpdatedAt: null,
+      };
     }
     const parsed = JSON.parse(raw) as Partial<DriveSyncConfig>;
+    const lastSyncAt = typeof parsed.lastSyncAt === "string" ? parsed.lastSyncAt : null;
+    const deviceInitialized =
+      typeof parsed.deviceInitialized === "boolean"
+        ? parsed.deviceInitialized
+        : Boolean(lastSyncAt);
     return {
       url: typeof parsed.url === "string" ? parsed.url : "",
       token: typeof parsed.token === "string" ? parsed.token : "",
       autoSync: parsed.autoSync !== false,
-      lastSyncAt: typeof parsed.lastSyncAt === "string" ? parsed.lastSyncAt : null,
+      lastSyncAt,
       pendingSync: Boolean(parsed.pendingSync),
+      deviceInitialized,
+      lastRemoteUpdatedAt:
+        typeof parsed.lastRemoteUpdatedAt === "string" ? parsed.lastRemoteUpdatedAt : lastSyncAt,
     };
   } catch {
-    return { url: "", token: "", autoSync: true, lastSyncAt: null, pendingSync: false };
+    return {
+      url: "",
+      token: "",
+      autoSync: true,
+      lastSyncAt: null,
+      pendingSync: false,
+      deviceInitialized: false,
+      lastRemoteUpdatedAt: null,
+    };
   }
 }
 
@@ -84,6 +117,29 @@ function formatHttpError(status: number, acao: string): Error {
   return new Error(`Erro HTTP ${status} ao ${acao}.`);
 }
 
+async function nativeOrFetchGet(endpointUrl: string, acao: string): Promise<unknown> {
+  if (Capacitor.isNativePlatform()) {
+    const res = await CapacitorHttp.get({
+      url: endpointUrl,
+      connectTimeout: 20_000,
+      readTimeout: 20_000,
+    });
+    if (res.status < 200 || res.status >= 300) {
+      throw formatHttpError(res.status, acao);
+    }
+    return res.data;
+  }
+
+  const res = await fetch(endpointUrl, {
+    method: "GET",
+    redirect: "follow",
+  });
+  if (!res.ok) {
+    throw formatHttpError(res.status, acao);
+  }
+  return await res.text();
+}
+
 /**
  * Envia o JSON para o Google Apps Script.
  * No Android (Capacitor), usa CapacitorHttp nativo com disableRedirects no POST
@@ -93,9 +149,15 @@ export async function pushDataToDrive(
   url: string,
   token: string,
   data: unknown,
+  options?: { force?: boolean; allowEmpty?: boolean },
 ): Promise<{ savedAt: string }> {
   const cleanUrl = url.trim();
-  const payload = JSON.stringify({ token: token.trim(), data });
+  const payload = JSON.stringify({
+    token: token.trim(),
+    data,
+    force: Boolean(options?.force),
+    allowEmpty: Boolean(options?.allowEmpty),
+  });
 
   let rawResponse: unknown;
 
@@ -116,15 +178,7 @@ export async function pushDataToDrive(
       if (!location) {
         throw new Error(`Redirecionamento HTTP ${res.status} sem URL de destino.`);
       }
-      const follow = await CapacitorHttp.get({
-        url: location,
-        connectTimeout: 20_000,
-        readTimeout: 20_000,
-      });
-      if (follow.status < 200 || follow.status >= 300) {
-        throw formatHttpError(follow.status, "enviar para o Google Drive");
-      }
-      rawResponse = follow.data;
+      rawResponse = await nativeOrFetchGet(location, "enviar para o Google Drive");
     } else if (res.status < 200 || res.status >= 300) {
       throw formatHttpError(res.status, "enviar para o Google Drive");
     } else {
@@ -163,28 +217,7 @@ export async function pullDataFromDrive(
   const endpoint = new URL(url.trim());
   endpoint.searchParams.set("token", token.trim());
 
-  let rawResponse: unknown;
-
-  if (Capacitor.isNativePlatform()) {
-    const res = await CapacitorHttp.get({
-      url: endpoint.toString(),
-      connectTimeout: 20_000,
-      readTimeout: 20_000,
-    });
-    if (res.status < 200 || res.status >= 300) {
-      throw formatHttpError(res.status, "baixar do Google Drive");
-    }
-    rawResponse = res.data;
-  } else {
-    const res = await fetch(endpoint.toString(), {
-      method: "GET",
-      redirect: "follow",
-    });
-    if (!res.ok) {
-      throw formatHttpError(res.status, "baixar do Google Drive");
-    }
-    rawResponse = await res.text();
-  }
+  const rawResponse = await nativeOrFetchGet(endpoint.toString(), "baixar do Google Drive");
 
   const json = parseJsonResponse<{
     ok?: boolean;
@@ -199,6 +232,70 @@ export async function pullDataFromDrive(
 
   return {
     exists: Boolean(json.exists),
+    data: json.data,
+    updatedAt: json.updatedAt,
+  };
+}
+
+/**
+ * Lista backups automáticos gravados na pasta yawalapiti-backups/ pelo Google Apps Script.
+ */
+export async function listDriveBackups(url: string, token: string): Promise<DriveBackupInfo[]> {
+  const endpoint = new URL(url.trim());
+  endpoint.searchParams.set("token", token.trim());
+  endpoint.searchParams.set("action", "listBackups");
+
+  const rawResponse = await nativeOrFetchGet(
+    endpoint.toString(),
+    "listar backups do Google Drive",
+  );
+
+  const json = parseJsonResponse<{
+    ok?: boolean;
+    error?: string;
+    backups?: DriveBackupInfo[];
+  }>(rawResponse);
+
+  if (!json.ok) {
+    throw new Error(json.error || "Não foi possível listar os backups no Google Drive.");
+  }
+  if (!Array.isArray(json.backups)) {
+    throw new Error(
+      "Seu Google Apps Script ainda está na versão antiga e não lista backups. Atualize o código do Apps Script e publique uma nova versão.",
+    );
+  }
+  return json.backups;
+}
+
+/**
+ * Baixa um backup específico salvo na pasta yawalapiti-backups/ do Google Drive.
+ */
+export async function downloadDriveBackup(
+  url: string,
+  token: string,
+  backupId: string,
+): Promise<{ data: unknown; updatedAt?: string }> {
+  const endpoint = new URL(url.trim());
+  endpoint.searchParams.set("token", token.trim());
+  endpoint.searchParams.set("action", "getBackup");
+  endpoint.searchParams.set("id", backupId.trim());
+
+  const rawResponse = await nativeOrFetchGet(
+    endpoint.toString(),
+    "baixar backup do Google Drive",
+  );
+
+  const json = parseJsonResponse<{
+    ok?: boolean;
+    error?: string;
+    data?: unknown;
+    updatedAt?: string;
+  }>(rawResponse);
+
+  if (!json.ok || !json.data) {
+    throw new Error(json.error || "Não foi possível restaurar o backup do Google Drive.");
+  }
+  return {
     data: json.data,
     updatedAt: json.updatedAt,
   };
