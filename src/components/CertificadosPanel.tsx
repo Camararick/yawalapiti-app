@@ -5,6 +5,8 @@ import { Button } from "@/components/ui/button";
 import { DateInput } from "@/components/ui/date-input";
 import {
   CAMPO_LABEL,
+  CAMPO_MULTILINHA,
+  CAMPO_PLACEHOLDER,
   MODELOS,
   gerarCertificadoPdf,
   type CampoId,
@@ -30,11 +32,15 @@ export function CertificadosPanel() {
 
   async function gerar() {
     setErro(null);
-    const usados = dados.slice(0, modelo.slots.length).map((d) => ({
-      ...d,
-      local: d.local ?? "Belo Horizonte",
-      grupo: d.grupo ?? GRUPO_PADRAO,
-    }));
+    const usados: DadosSlot[] = dados.slice(0, modelo.slots.length).map((d, i) =>
+      i > 0 && !d.nome?.trim()
+        ? {}
+        : {
+            ...d,
+            local: d.local ?? "Belo Horizonte",
+            grupo: d.grupo ?? GRUPO_PADRAO,
+          },
+    );
     if (!usados.some((d) => d.nome?.trim())) {
       setErro("Preencha o nome do jovem.");
       return;
@@ -65,11 +71,20 @@ export function CertificadosPanel() {
           value={modeloId}
           onChange={(e) => setModeloId(e.target.value)}
         >
-          {MODELOS.map((m) => (
-            <option key={m.id} value={m.id}>
-              {m.nome}
-            </option>
-          ))}
+          <optgroup label="Modelos novos">
+            {MODELOS.filter((m) => m.grupo === "novos").map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.nome}
+              </option>
+            ))}
+          </optgroup>
+          <optgroup label="Modelos antigos">
+            {MODELOS.filter((m) => m.grupo !== "novos").map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.nome}
+              </option>
+            ))}
+          </optgroup>
         </select>
       </label>
 
@@ -91,12 +106,27 @@ export function CertificadosPanel() {
           {(Object.keys(slot.campos) as CampoId[]).map((c) => (
             <label key={c} className="block text-sm">
               {CAMPO_LABEL[c]}
-              <input
-                list={c === "nome" && jovensOrdenados.length > 0 ? "lista-jovens-certificado" : undefined}
-                className={`${inputCls} mt-1`}
-                value={dados[i]?.[c] ?? (c === "grupo" ? GRUPO_PADRAO : "")}
-                onChange={(e) => set(i, c, e.target.value)}
-              />
+              {CAMPO_MULTILINHA.has(c) ? (
+                <textarea
+                  rows={2}
+                  className={`${inputCls} mt-1 resize-y`}
+                  placeholder={CAMPO_PLACEHOLDER[c]}
+                  value={dados[i]?.[c] ?? ""}
+                  onChange={(e) => set(i, c, e.target.value)}
+                />
+              ) : (
+                <input
+                  list={
+                    c === "nome" && jovensOrdenados.length > 0
+                      ? "lista-jovens-certificado"
+                      : undefined
+                  }
+                  className={`${inputCls} mt-1`}
+                  placeholder={CAMPO_PLACEHOLDER[c]}
+                  value={dados[i]?.[c] ?? (c === "grupo" ? GRUPO_PADRAO : "")}
+                  onChange={(e) => set(i, c, e.target.value)}
+                />
+              )}
             </label>
           ))}
           <div className="grid sm:grid-cols-2 gap-3">
